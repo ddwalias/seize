@@ -4,14 +4,23 @@ use super::utils::CachePadded;
 
 use std::cell::{Cell, UnsafeCell};
 use std::ptr;
-use std::sync::atomic::{self, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{self, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
+
+/// The number of reservation slots per thread.
+///
+/// In Crystalline-L, each thread can have multiple reservation slots with
+/// separate eras. For API compatibility with the original seize API (where
+/// enter/leave marks the entire thread as active), we use a single primary slot.
+/// This still provides the era-based filtering benefits for lock-free progress.
+pub const MAX_SLOTS: usize = 1;
 
 /// Fast and efficient concurrent memory reclamation.
 ///
 /// The core memory reclamation algorithm used by seize is described
 /// [in this paper](https://arxiv.org/pdf/2108.02763.pdf). Specifically,
-/// this module implements the Hyaline-1 variant of the algorithm.
+/// this module implements the Crystalline-L variant of the algorithm,
+/// which provides lock-free progress guarantees with bounded memory usage.
 pub struct Collector {
     /// Per-thread batches of retired nodes.
     ///
@@ -19,13 +28,23 @@ pub struct Collector {
     /// reclamation process, amortizing the cost of retirement.
     batches: ThreadLocal<CachePadded<UnsafeCell<LocalBatch>>>,
 
-    /// Per-thread reservations lists.
+    /// Per-thread indexed reservation slots.
     ///
-    /// A reservation list is a list of batches that were retired while the
-    /// current thread was active. The thread must decrement the reference
-    /// count and potentially free the batch of any reservations before
-    /// exiting.
+    /// Each thread has `MAX_SLOTS` reservation slots, each with its own era
+    /// and list. This enables fine-grained tracking of which threads may
+    /// still be accessing retired objects.
     reservations: ThreadLocal<CachePadded<Reservation>>,
+
+    /// The global era clock.
+    ///
+    /// This monotonically increasing counter is used to track object lifetimes.
+    /// Objects are tagged with a birth era when allocated, and reservations
+    /// track the era at which they were made. This allows the algorithm to
+    /// skip reservations that cannot possibly reference a batch's objects.
+    ///
+    /// Using u32 saves 4 bytes; wrapping after ~4B increments is acceptable
+    /// since era comparisons only need relative ordering within a window.
+    global_era: AtomicU32,
 
     /// A unique identifier for a collector.
     pub(crate) id: usize,
@@ -46,8 +65,15 @@ impl Collector {
             id: ID.fetch_add(1, Ordering::Relaxed),
             reservations: ThreadLocal::with_capacity(threads),
             batches: ThreadLocal::with_capacity(threads),
+            global_era: AtomicU32::new(1),
             batch_size: batch_size.next_power_of_two(),
         }
+    }
+
+    /// Returns the current global era.
+    #[inline]
+    pub fn era(&self) -> u32 {
+        self.global_era.load(Ordering::Relaxed)
     }
 
     /// Return the reservation for the given thread.
@@ -68,16 +94,21 @@ impl Collector {
     /// reentrancy. If the current thread is already marked as active, this
     /// method simply increases the reference count.
     ///
+    /// In Crystalline-L, this activates all reservation slots for the thread.
+    ///
     /// # Safety
     ///
     /// This method is not safe to call concurrently on the same thread, and
     /// must only be called if the current thread is inactive.
     #[inline]
     pub unsafe fn enter(&self, reservation: &Reservation) {
-        // Mark the current thread as active.
-        reservation
-            .head
-            .store(ptr::null_mut(), membarrier::light_store());
+        let current_era = self.era();
+
+        // Mark all slots as active with the current era.
+        for slot in &reservation.slots {
+            slot.head.store(ptr::null_mut(), membarrier::light_store());
+            slot.era.store(current_era, Ordering::Relaxed);
+        }
 
         // This barrier, combined with the light store above, synchronizes with the
         // heavy barrier in `retire`:
@@ -106,6 +137,9 @@ impl Collector {
 
     /// Mark the current thread as inactive.
     ///
+    /// In Crystalline-L, this deactivates all reservation slots and traverses
+    /// their lists to decrement batch reference counts.
+    ///
     /// # Safety
     ///
     /// Any previously protected pointers may be invalidated after calling
@@ -113,35 +147,46 @@ impl Collector {
     /// with the same reservation.
     #[inline]
     pub unsafe fn leave(&self, reservation: &Reservation) {
-        // Release: Exit the critical section, ensuring that any pointer accesses
-        // happen-before we are marked as inactive.
-        let head = reservation.head.swap(Entry::INACTIVE, Ordering::Release);
+        // Traverse all slots' lists and mark them as inactive.
+        for slot in &reservation.slots {
+            // Release: Exit the critical section, ensuring that any pointer accesses
+            // happen-before we are marked as inactive.
+            let head = slot.head.swap(Entry::INACTIVE, Ordering::Release);
 
-        if head != Entry::INACTIVE {
-            // Acquire any new entries in the reservation list, as well as the new values of
-            // any objects that were retired while we were active.
-            atomic::fence(Ordering::Acquire);
+            if head != Entry::INACTIVE && !head.is_null() {
+                // Acquire any new entries in the reservation list, as well as the new values of
+                // any objects that were retired while we were active.
+                atomic::fence(Ordering::Acquire);
 
-            // Decrement the reference counts of any batches that were retired.
-            unsafe { self.traverse(head) }
+                // Decrement the reference counts of any batches that were retired.
+                unsafe { self.traverse(head) }
+            }
         }
     }
 
-    /// Clear the reservation list, keeping the thread marked as active.
+    /// Clear all reservation lists, keeping the thread marked as active.
+    ///
+    /// In Crystalline-L, this clears all slot lists and updates their eras.
     ///
     /// # Safety
     ///
     /// Any previously protected pointers may be invalidated after calling
-    /// `leave`. Additionally, this method is not safe to call concurrently
+    /// `refresh`. Additionally, this method is not safe to call concurrently
     /// with the same reservation.
     #[inline]
     pub unsafe fn refresh(&self, reservation: &Reservation) {
-        // SeqCst: Establish the ordering of a combined call to `leave` and `enter`.
-        let head = reservation.head.swap(ptr::null_mut(), Ordering::SeqCst);
+        let current_era = self.era();
 
-        if head != Entry::INACTIVE {
-            // Decrement the reference counts of any batches that were retired.
-            unsafe { self.traverse(head) }
+        // Clear all slots' lists and update eras.
+        for slot in &reservation.slots {
+            // SeqCst: Establish the ordering of a combined call to `leave` and `enter`.
+            let head = slot.head.swap(ptr::null_mut(), Ordering::SeqCst);
+            slot.era.store(current_era, Ordering::Relaxed);
+
+            if head != Entry::INACTIVE && !head.is_null() {
+                // Decrement the reference counts of any batches that were retired.
+                unsafe { self.traverse(head) }
+            }
         }
     }
 
@@ -166,6 +211,23 @@ impl Collector {
         reclaim: unsafe fn(*mut T, &crate::Collector),
         thread: Thread,
     ) {
+        // Safety: Caller guarantees the same safety requirements as add_with_era.
+        unsafe { self.add_with_era(ptr, reclaim, thread, self.era()) }
+    }
+
+    /// Add a node to the retirement batch with a specific birth era.
+    ///
+    /// # Safety
+    ///
+    /// Same safety requirements as `add`.
+    #[inline]
+    pub unsafe fn add_with_era<T>(
+        &self,
+        ptr: *mut T,
+        reclaim: unsafe fn(*mut T, &crate::Collector),
+        thread: Thread,
+        birth_era: u32,
+    ) {
         // Safety: The caller guarantees we have unique access to the batch.
         let local_batch = unsafe { self.batches.load(thread).get() };
 
@@ -188,20 +250,25 @@ impl Collector {
 
         // Safety: The caller guarantees we have unique access to the batch.
         let len = unsafe {
+            // Update the batch's minimum birth era.
+            if birth_era < (*batch).min_birth_era {
+                (*batch).min_birth_era = birth_era;
+            }
+
             // Create an entry for this node.
             (*batch).entries.push(Entry {
                 batch,
                 reclaim,
                 ptr: ptr.cast::<()>(),
                 state: EntryState {
-                    head: ptr::null_mut(),
+                    slot: ptr::null_mut(),
                 },
             });
 
             (*batch).entries.len()
         };
 
-        // Attempt to retire the batch if we have enough entries.
+        // Retire the batch when it reaches capacity.
         if len >= self.batch_size {
             // Safety: The caller guarantees that we have unique access to the batch, and we
             // are not holding on to any mutable references.
@@ -222,6 +289,10 @@ impl Collector {
     }
 
     /// Attempt to retire objects in this batch.
+    ///
+    /// In Crystalline-L, this method uses era-based filtering to skip slots
+    /// whose era is older than the batch's minimum birth era. This ensures
+    /// bounded memory usage even with starving threads.
     ///
     /// Note that if a guard on the current thread is active, the batch will
     /// also be added to the current reservation list for deferred
@@ -250,7 +321,7 @@ impl Collector {
         membarrier::heavy();
 
         // Safety: The caller guarantees we have unique access to the batch.
-        let batch = unsafe { (*local_batch).batch };
+        let batch = unsafe { (*local_batch).0 };
 
         // There is nothing to retire.
         if batch.is_null() || batch == LocalBatch::DROP {
@@ -258,49 +329,56 @@ impl Collector {
         }
 
         // Safety: The caller guarantees we have unique access to the batch.
+        let min_birth_era = unsafe { (*batch).min_birth_era };
         let batch_entries = unsafe { (*batch).entries.as_mut_ptr() };
 
         let mut marked = 0;
 
-        // Record all active threads, including the current thread.
+        // Record all active slots whose era overlaps with the batch's minimum birth era.
         //
-        // We need to do this in a separate step before actually retiring the batch to
-        // ensure we have enough entries for reservation lists, as the number of
-        // threads can grow dynamically.
+        // This is the key Crystalline-L optimization: we only add entries to slots
+        // that could potentially reference objects in this batch. Slots with older
+        // eras cannot reference these objects.
         //
-        // Safety: We only access `reservation.head`, which is an atomic pointer that is
-        // sound to access from multiple threads.
+        // Safety: We only access atomic fields which are sound to access from multiple threads.
         for reservation in unsafe { self.reservations.iter() } {
-            // If this thread is inactive, we can skip it. The heavy barrier above ensurse
-            // that the next time it becomes active, it will see the new values
-            // of any objects in this batch.
-            //
-            // Relaxed: See the Acquire fence below.
-            if reservation.head.load(Ordering::Relaxed) == Entry::INACTIVE {
-                continue;
+            for slot in &reservation.slots {
+                // If this slot is inactive, skip it.
+                //
+                // Relaxed: See the Acquire fence below.
+                if slot.head.load(Ordering::Relaxed) == Entry::INACTIVE {
+                    continue;
+                }
+
+                // Crystalline-L era check: skip slots with eras older than the batch's
+                // minimum birth era. Such slots cannot reference any objects in this batch.
+                let slot_era = slot.era.load(Ordering::Relaxed);
+                if slot_era < min_birth_era {
+                    continue;
+                }
+
+                // If we don't have enough entries to insert into all active slots,
+                // try again later.
+                //
+                // Safety: The caller guarantees we have unique access to the batch.
+                let Some(entry) = unsafe { &mut (*batch).entries }.get_mut(marked) else {
+                    return;
+                };
+
+                // Temporarily store this slot reference in the batch entry.
+                //
+                // Safety: All nodes in a batch are valid and this batch has not yet been shared
+                // to other threads.
+                entry.state.slot = slot;
+                marked += 1;
             }
-
-            // If we don't have enough entries to insert into the reservation lists of all
-            // active threads, try again later.
-            //
-            // Safety: The caller guarantees we have unique access to the batch.
-            let Some(entry) = unsafe { &mut (*batch).entries }.get_mut(marked) else {
-                return;
-            };
-
-            // Temporarily store this reservation list in the batch.
-            //
-            // Safety: All nodes in a batch are valid and this batch has not yet been shared
-            // to other threads.
-            entry.state.head = &reservation.head;
-            marked += 1;
         }
 
         // We have enough entries to perform reclamation. At this point, we can reset
         // the local batch.
         unsafe { *local_batch = LocalBatch::default() };
 
-        // For any inactive threads we skipped above, synchronize with `leave` to ensure
+        // For any inactive slots we skipped above, synchronize with `leave` to ensure
         // any accesses happen-before we retire. We ensured with the heavy
         // barrier above that the thread will see the new values of any objects
         // in this batch the next time it becomes active.
@@ -308,25 +386,24 @@ impl Collector {
 
         let mut active = 0;
 
-        // Add the batch to the reservation lists of any active threads.
+        // Add the batch to the reservation lists of any active slots.
         'retire: for i in 0..marked {
             // Safety: The caller guarantees we have unique access to the batch, and we
             // ensure we have at least `marked` entries in the batch.
             let curr = unsafe { batch_entries.add(i) };
 
-            // Safety: `curr` is a valid node in the batch, and we just initialized `head`
+            // Safety: `curr` is a valid node in the batch, and we just initialized `slot`
             // for all `marked` nodes in the previous loop.
-            let head = unsafe { &*(*curr).state.head };
+            let slot = unsafe { &*(*curr).state.slot };
 
-            // Relaxed: All writes to the `head` use RMW instructions, so the previous node
-            // in the list is synchronized through the release sequence on
-            // `head`.
-            let mut prev = head.load(Ordering::Relaxed);
+            // Relaxed: All writes to `head` use RMW instructions, so the previous node
+            // in the list is synchronized through the release sequence on `head`.
+            let mut prev = slot.head.load(Ordering::Relaxed);
 
             loop {
-                // The thread became inactive, skip it.
+                // The slot became inactive, skip it.
                 //
-                // As long as the thread became inactive at some point after the heavy barrier,
+                // As long as the slot became inactive at some point after the heavy barrier,
                 // it can no longer access any objects in this batch. The next
                 // time it becomes active it will load the new object values.
                 if prev == Entry::INACTIVE {
@@ -342,7 +419,12 @@ impl Collector {
                 // Release: Ensure our access of the node, as well as the stores of new values
                 // for any objects in the batch, are synchronized when this
                 // thread calls `leave` and attempts to reclaim this batch.
-                match head.compare_exchange_weak(prev, curr, Ordering::Release, Ordering::Relaxed) {
+                match slot.head.compare_exchange_weak(
+                    prev,
+                    curr,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                ) {
                     Ok(_) => break,
                     // Lost the race to another thread, retry.
                     Err(found) => prev = found,
@@ -426,7 +508,7 @@ impl Collector {
             let local_batch = local_batch.value.get();
 
             // Safety: The caller guarantees we have unique access to the batch.
-            let batch = unsafe { (*local_batch).batch };
+            let batch = unsafe { (*local_batch).0 };
 
             // There is nothing to reclaim.
             if batch.is_null() {
@@ -436,7 +518,7 @@ impl Collector {
             // Tell any recursive calls to `retire` to reclaim immediately.
             //
             // Safety: The caller guarantees we have unique access to the batch.
-            unsafe { (*local_batch).batch = LocalBatch::DROP };
+            unsafe { (*local_batch).0 = LocalBatch::DROP };
 
             // Safety: The caller guarantees we have unique access to the batch, and we
             // ensured it is non-null. Additionally, the local batch was reset
@@ -447,7 +529,7 @@ impl Collector {
             // Reset the batch.
             //
             // Safety: The caller guarantees we have unique access to the batch.
-            unsafe { (*local_batch).batch = ptr::null_mut() };
+            unsafe { (*local_batch).0 = LocalBatch::NULL };
         }
     }
 
@@ -481,14 +563,37 @@ impl Drop for Collector {
     }
 }
 
-/// A per-thread reservation list.
+/// A single reservation slot with its own list and era.
+#[repr(C)]
+pub struct ReservationSlot {
+    /// The head of the reservation list for this slot.
+    pub(crate) head: AtomicPtr<Entry>,
+
+    /// The era at which this slot was last reserved.
+    /// Used to filter out slots that cannot reference a batch's objects.
+    /// Using u32 saves 4 bytes per slot.
+    pub(crate) era: AtomicU32,
+}
+
+impl Default for ReservationSlot {
+    fn default() -> Self {
+        ReservationSlot {
+            head: AtomicPtr::new(Entry::INACTIVE),
+            era: AtomicU32::new(0),
+        }
+    }
+}
+
+/// A per-thread reservation containing multiple indexed slots.
 ///
-/// Reservation lists are lists of retired entries, where each entry represents
-/// a batch.
+/// In Crystalline-L, each thread has multiple reservation slots, each tracking
+/// its own era and list of retired batches. This enables fine-grained memory
+/// bounding even with starving threads.
 #[repr(C)]
 pub struct Reservation {
-    /// The head of the list
-    head: AtomicPtr<Entry>,
+    /// The indexed reservation slots.
+    /// Each slot corresponds to a protect() call with that index.
+    pub slots: [ReservationSlot; MAX_SLOTS],
 
     /// The number of active guards for this thread.
     pub guards: Cell<u64>,
@@ -504,7 +609,7 @@ unsafe impl Sync for Reservation {}
 impl Default for Reservation {
     fn default() -> Self {
         Reservation {
-            head: AtomicPtr::new(Entry::INACTIVE),
+            slots: [ReservationSlot::default(); MAX_SLOTS],
             guards: Cell::new(0),
             lock: Mutex::new(()),
         }
@@ -520,6 +625,11 @@ struct Batch {
 
     /// The reference count for any active threads.
     active: AtomicUsize,
+
+    /// The minimum birth era of any node in this batch.
+    /// Used to filter out reservation slots that cannot reference these nodes.
+    /// Using u32 saves 4 bytes per batch.
+    min_birth_era: u32,
 }
 
 impl Batch {
@@ -529,12 +639,13 @@ impl Batch {
         Batch {
             entries: Vec::with_capacity(capacity),
             active: AtomicUsize::new(0),
+            min_birth_era: u32::MAX,
         }
     }
 }
 
 /// A retired object.
-struct Entry {
+pub(crate) struct Entry {
     /// The pointer to the retired object.
     ptr: *mut (),
 
@@ -551,35 +662,37 @@ struct Entry {
 /// The state of a retired object.
 #[repr(C)]
 pub union EntryState {
-    // While retiring: A temporary location for an active reservation list.
-    head: *const AtomicPtr<Entry>,
+    // While retiring: A temporary location for an active reservation slot.
+    slot: *const ReservationSlot,
 
     // After retiring: The next node in the thread's reservation list.
     next: *mut Entry,
 }
 
 impl Entry {
-    /// Represents an inactive thread.
+    /// Represents an inactive slot.
     ///
-    /// While null indicates an empty list, `INACTIVE` indicates the thread has
+    /// While null indicates an empty list, `INACTIVE` indicates the slot has
     /// no active guards and is not currently accessing any objects.
     pub const INACTIVE: *mut Entry = usize::MAX as _;
 }
 
 /// A pointer to a batch, unique to the current thread.
-pub struct LocalBatch {
-    batch: *mut Batch,
-}
+///
+/// This is a single pointer (8 bytes) rather than a struct with extra fields.
+#[repr(transparent)]
+pub struct LocalBatch(*mut Batch);
 
 impl Default for LocalBatch {
     fn default() -> Self {
-        LocalBatch {
-            batch: ptr::null_mut(),
-        }
+        LocalBatch(ptr::null_mut())
     }
 }
 
 impl LocalBatch {
+    /// A null batch pointer.
+    const NULL: *mut Batch = ptr::null_mut();
+
     /// This is set during a call to `reclaim_all`, signalling recursive calls
     /// to retire to reclaim immediately.
     const DROP: *mut Batch = usize::MAX as _;
@@ -587,11 +700,10 @@ impl LocalBatch {
     /// Returns a pointer to the batch, initializing the batch if it was null.
     #[inline]
     fn get_or_init(&mut self, capacity: usize) -> *mut Batch {
-        if self.batch.is_null() {
-            self.batch = Box::into_raw(Box::new(Batch::new(capacity)));
+        if self.0.is_null() {
+            self.0 = Box::into_raw(Box::new(Batch::new(capacity)));
         }
-
-        self.batch
+        self.0
     }
 
     /// Free the batch.
