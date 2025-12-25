@@ -58,7 +58,9 @@ where
 
         ThreadLocal {
             // safety: `AtomicPtr` has the same representation as a pointer
-            buckets: unsafe { mem::transmute(buckets) },
+            buckets: unsafe {
+                mem::transmute::<[*mut Entry<T>; BUCKETS], [AtomicPtr<Entry<T>>; BUCKETS]>(buckets)
+            },
             threads: AtomicUsize::new(0),
         }
     }
@@ -178,7 +180,10 @@ where
             }
 
             let _ = unsafe {
-                Box::from_raw(std::slice::from_raw_parts_mut(bucket_ptr, this_bucket_size))
+                Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    bucket_ptr,
+                    this_bucket_size,
+                ))
             };
         }
     }

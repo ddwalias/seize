@@ -12,9 +12,9 @@ categories = ["concurrency", "memory-management"]
 [dependencies]
 
 [dev-dependencies]
-criterion = "0.3.5"
-crossbeam-epoch = "0.9.8"
-haphazard = { git = "https://github.com/jonhoo/haphazard", rev = "e0e18f60f78652a63aba235be854f87d106c1a1b" }
+criterion = "0.8.1"
+crossbeam-epoch = "0.9.18"
+haphazard = { git = "https://github.com/jonhoo/haphazard", rev = "f5d573a2a22c52f9850246235b5ee4f098de401e" }
 
 [[bench]]
 name = "stack"

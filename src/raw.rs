@@ -1,575 +1,1299 @@
+//! Core Crystalline-L memory reclamation algorithm.
+//!
+//! This module implements the lock-free Crystalline-L algorithm from
+//! "Crystalline: Fast and Memory Efficient Wait-Free Reclamation"
+//! by Nikolaev & Ravindran (arXiv:2108.02763).
+//!
+//! ## Key Features
+//!
+//! - **Index-based reservations**: Each thread has MAX_IDX reservation slots
+//! - **Dynamic batching**: try_retire() called periodically, not just at threshold
+//! - **Era-based protection**: Birth eras allow skipping inactive threads
+//! - **Asynchronous reclamation**: Any thread can reclaim any batch
+
+use crate::header::{Header, INVPTR, REFC_PROTECT};
 use crate::tls::ThreadLocal;
 use crate::utils::CachePadded;
-use crate::{AsLink, Link};
 
 use std::cell::{Cell, UnsafeCell};
-use std::mem::{self, ManuallyDrop};
 use std::num::NonZeroU64;
 use std::ptr;
-use std::sync::atomic::{self, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{self, AtomicPtr, AtomicU64, Ordering};
 
-// Fast, lock-free, robust concurrent memory reclamation.
-//
-// The core algorithm is described [in this paper](https://arxiv.org/pdf/2108.02763.pdf).
-pub struct Collector {
-    // The global epoch value
+/// Default number of reservation slots per thread.
+pub const DEFAULT_MAX_IDX: usize = 2;
+
+/// Default frequency of try_retire() calls.
+const DEFAULT_RETIRE_FREQ: usize = 120;
+
+/// Default frequency of era advancement.
+const DEFAULT_EPOCH_FREQ: u64 = 110;
+
+/// Core collector managing memory reclamation state.
+pub struct Collector<const MAX_IDX: usize = DEFAULT_MAX_IDX> {
+    /// Global era clock, incremented periodically during allocation.
     pub(crate) epoch: AtomicU64,
-    // Per-thread reservations lists
-    reservations: ThreadLocal<CachePadded<Reservation>>,
-    // Per-thread batches of retired nodes
+
+    /// Per-thread reservation arrays (MAX_IDX slots per thread).
+    reservations: ThreadLocal<CachePadded<Reservations<MAX_IDX>>>,
+
+    /// Per-thread retirement batches.
     batches: ThreadLocal<UnsafeCell<CachePadded<Batch>>>,
-    // The number of nodes allocated per-thread
-    node_count: ThreadLocal<UnsafeCell<u64>>,
-    // The number of node allocations before advancing the global epoch
+
+    /// Per-thread allocation counter for era advancement.
+    alloc_count: ThreadLocal<UnsafeCell<u64>>,
+
+    /// Number of allocations before advancing the era.
     pub(crate) epoch_frequency: Option<NonZeroU64>,
-    // The number of nodes in a batch before we free
-    pub(crate) batch_size: usize,
+
+    /// Frequency of try_retire() calls during retire().
+    pub(crate) retire_freq: usize,
 }
 
-impl Collector {
-    pub fn with_threads(threads: usize, epoch_frequency: NonZeroU64, batch_size: usize) -> Self {
+impl<const MAX_IDX: usize> Collector<MAX_IDX> {
+    /// Create a new collector with default settings.
+    pub fn new() -> Self {
+        Self::with_config(NonZeroU64::new(DEFAULT_EPOCH_FREQ), DEFAULT_RETIRE_FREQ)
+    }
+
+    /// Create a collector with estimated thread count.
+    pub fn with_threads(threads: usize, epoch_freq: NonZeroU64, retire_freq: usize) -> Self {
         Self {
             epoch: AtomicU64::new(1),
             reservations: ThreadLocal::with_capacity(threads),
             batches: ThreadLocal::with_capacity(threads),
-            node_count: ThreadLocal::with_capacity(threads),
-            epoch_frequency: Some(epoch_frequency),
-            batch_size,
+            alloc_count: ThreadLocal::with_capacity(threads),
+            epoch_frequency: Some(epoch_freq),
+            retire_freq,
         }
     }
 
-    // Create a new node.
-    pub fn node(&self) -> Node {
-        // safety: node counts are only accessed by the current thread
-        let count = unsafe { &mut *self.node_count.load().get() };
+    /// Create a collector with custom configuration.
+    pub fn with_config(epoch_freq: Option<NonZeroU64>, retire_freq: usize) -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(Into::into)
+            .unwrap_or(1);
+
+        Self {
+            epoch: AtomicU64::new(1),
+            reservations: ThreadLocal::with_capacity(cpus),
+            batches: ThreadLocal::with_capacity(cpus),
+            alloc_count: ThreadLocal::with_capacity(cpus),
+            epoch_frequency: epoch_freq,
+            retire_freq,
+        }
+    }
+
+    /// Get the current global era.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn current_era(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Allocate a birth era for a new object, potentially advancing the global era.
+    #[inline]
+    pub fn alloc_era(&self) -> u64 {
+        // Safety: alloc_count is only accessed by the current thread
+        let count_ptr = self.alloc_count.load().get();
+        let count = unsafe { &mut *count_ptr };
         *count += 1;
 
-        // record the current epoch value
-        //
-        // note that it's fine if we see older epoch values here, which just means more
-        // threads will be counted as active than might actually be
-        let birth_epoch = match self.epoch_frequency {
-            // advance the global epoch
+        match self.epoch_frequency {
             Some(ref freq) if *count % freq.get() == 0 => {
+                // Time to advance the era
                 self.epoch.fetch_add(1, Ordering::Relaxed) + 1
             }
             Some(_) => self.epoch.load(Ordering::Relaxed),
-            // we aren't tracking epochs
-            None => 0,
-        };
-
-        Node {
-            reclaim: mem::drop,
-            batch_link: ptr::null_mut(),
-            reservation: ReservationNode { birth_epoch },
-            batch: BatchNode {
-                ref_count: ManuallyDrop::new(AtomicUsize::new(0)),
-            },
+            None => 0, // Era tracking disabled
         }
     }
 
-    // Mark the current thread as active.
-    pub fn enter(&self) {
-        let reservation = self.reservations.load();
-
-        // calls to `enter` may be reentrant, so we need to keep track of the number
-        // of active guards for the current thread
-        let guards = reservation.guards.get();
-        reservation.guards.set(guards + 1);
-
-        // avoid clearing already active reservation lists
-        if guards == 0 {
-            // mark the thread as active
-            //
-            // seqcst: establish a total order between this store and the fence in `retire`
-            // - if our store comes first, the thread retiring will see that we are active
-            // - if the fence comes first, we will see the new values of any pointers being
-            //   retired by that thread (all pointer loads are also seqcst and thus participate
-            //   in the total order)
-            reservation.head.store(ptr::null_mut(), Ordering::SeqCst);
-        }
-    }
-
-    // Load an atomic pointer.
+    /// Pin a reservation slot, returning true if this is the first pin.
+    ///
+    /// The slot is marked as active (list = null instead of INVPTR).
     #[inline]
-    pub fn protect<T>(&self, ptr: &AtomicPtr<T>, _ordering: Ordering) -> *mut T {
+    pub fn pin(&self, index: usize) {
+        debug_assert!(index < MAX_IDX, "index out of bounds");
+
+        let reservations = self.reservations.load();
+        let slot = &reservations.slots[index];
+
+        // Increment guard count
+        let guards = slot.guards.get();
+        slot.guards.set(guards + 1);
+
+        if guards == 0 {
+            // First guard for this slot - mark as active
+            // SeqCst: establish total order with fence in try_retire
+            slot.list.store(ptr::null_mut(), Ordering::SeqCst);
+        }
+    }
+
+    /// Unpin a reservation slot, traversing any accumulated nodes.
+    #[inline]
+    pub fn unpin(&self, index: usize) {
+        debug_assert!(index < MAX_IDX, "index out of bounds");
+
+        let reservations = self.reservations.load();
+        let slot = &reservations.slots[index];
+
+        let guards = slot.guards.get();
+        slot.guards.set(guards - 1);
+
+        if guards == 1 {
+            // Last guard for this slot - mark as inactive and traverse
+            // AcqRel: release critical section, acquire any new nodes
+            let head = slot.list.swap(INVPTR, Ordering::AcqRel);
+
+            if !head.is_null() && head != INVPTR {
+                // Safety: head is a valid reservation list
+                unsafe { self.traverse(head) };
+            }
+        }
+    }
+
+    /// The protect loop - safely load a pointer with era tracking.
+    ///
+    /// This implements the core Crystalline-L protection algorithm:
+    /// 1. Load the pointer
+    /// 2. Check if our era matches the global era
+    /// 3. If not, update our era and retry
+    #[inline]
+    pub fn protect<T>(&self, index: usize, ptr: &AtomicPtr<T>) -> *mut T {
         if self.epoch_frequency.is_none() {
-            // epoch tracking is disabled, but pointer loads still need to be seqcst to participate
-            // in the total order. see `enter` for details
+            // Era tracking disabled, but loads still need SeqCst for total order
             return ptr.load(Ordering::SeqCst);
         }
 
-        let reservation = self.reservations.load();
+        let reservations = self.reservations.load();
+        let slot = &reservations.slots[index];
 
-        // load the last epoch we recorded
-        //
-        // relaxed: the reservation epoch is only modified by the current thread
-        let mut prev_epoch = reservation.epoch.load(Ordering::Relaxed);
+        // Load our last recorded era
+        let mut prev_era = slot.era.load(Ordering::Relaxed);
 
         loop {
-            // seqcst:
-            // - ensure that this load participates in the total order. see the store
-            //   to reservation.head and reservation.epoch for details
-            // - acquire the birth epoch of the pointer. we need to record at least
-            //   that epoch below to let other threads know we have access to this pointer
-            //   (TOOD: this requires pointers to be stored with release ordering, which is
-            //   not documented)
-            let ptr = ptr.load(Ordering::SeqCst);
+            // SeqCst: participate in total order with retire's fence
+            let loaded = ptr.load(Ordering::SeqCst);
 
-            // relaxed: we acquired at least the pointer's birth epoch above
-            let current_epoch = self.epoch.load(Ordering::Relaxed);
+            // Relaxed: we already have SeqCst above
+            let curr_era = self.epoch.load(Ordering::Relaxed);
 
-            // we were already marked as active in the birth epoch, so we are safe
-            if prev_epoch == current_epoch {
-                return ptr;
+            if prev_era == curr_era {
+                return loaded;
             }
 
-            // our epoch is out of date, record the new one and try again
-            //
-            // seqcst: establish a total order between this store and the fence in `retire`
-            // - if our store comes first, the thread retiring will see that we are active in
-            //   the current epoch
-            // - if the fence comes first, we will see the new values of any pointers being
-            //   retired by that thread (all pointer loads are also seqcst and thus participate
-            //   in the total order)
-            reservation.epoch.store(current_epoch, Ordering::SeqCst);
-            prev_epoch = current_epoch;
+            // Era changed - update and retry
+            prev_era = self.update_era(index, curr_era);
         }
     }
 
-    // Mark the current thread as inactive.
-    pub fn leave(&self) {
-        let reservation = self.reservations.load();
+    /// Update the era for a reservation slot, traversing any pending nodes.
+    #[inline]
+    fn update_era(&self, index: usize, mut curr_era: u64) -> u64 {
+        let reservations = self.reservations.load();
+        let slot = &reservations.slots[index];
 
-        // decrement the active guard count
-        let guards = reservation.guards.get();
-        reservation.guards.set(guards - 1);
+        // If there are pending nodes, traverse them before updating era
+        if !slot.list.load(Ordering::Relaxed).is_null() {
+            let list = slot.list.swap(ptr::null_mut(), Ordering::AcqRel);
 
-        // we can only decrement reference counts after all guards for the current thread
-        // are dropped
-        if guards == 1 {
-            // release: exit the critical section
-            // acquire: acquire any new reservation nodes
-            let head = reservation.head.swap(Node::INACTIVE, Ordering::AcqRel);
-
-            if head != Node::INACTIVE {
-                // decrement the reference counts of any nodes that were added
-                unsafe { Collector::traverse(head) }
+            if list != INVPTR && !list.is_null() {
+                // Safety: list is a valid reservation list
+                unsafe { self.traverse(list) };
             }
+
+            // Re-read era after traversal
+            curr_era = self.epoch.load(Ordering::Relaxed);
         }
+
+        // SeqCst: establish total order with retire's fence
+        slot.era.store(curr_era, Ordering::SeqCst);
+        curr_era
     }
 
-    // Decrement any reference counts, keeping the thread marked as active.
-    pub unsafe fn refresh(&self) {
-        let reservation = self.reservations.load();
-        let guards = reservation.guards.get();
+    /// Add a node to the retirement batch.
+    ///
+    /// # Safety
+    ///
+    /// - `header` must be a valid header pointer from a CrystallineBox allocation
+    /// - The header must not have been retired before
+    /// - The reclaim function must correctly handle the data type
+    #[inline]
+    pub unsafe fn retire(&self, header: *mut Header, reclaim: unsafe fn(*mut u8)) {
+        debug_assert!(!header.is_null(), "attempted to retire null header");
 
-        // we can only decrement reference counts after all guards for the current
-        // thread are dropped
-        if guards == 1 {
-            // release: exit the critical section
-            // acquire: acquire any new reservation nodes and the values of any pointers
-            // that were retired
-            let head = reservation.head.swap(ptr::null_mut(), Ordering::AcqRel);
-
-            if head != Node::INACTIVE {
-                // decrement the reference counts of any nodes that were added
-                unsafe { Collector::traverse(head) }
-            }
-        }
-    }
-
-    // Add a node to the retirement batch, retiring the batch if `batch_size` is reached.
-    //
-    // # Safety
-    //
-    // `ptr` is a valid pointer.
-    pub unsafe fn add<T>(&self, ptr: *mut T, reclaim: unsafe fn(*mut Link))
-    where
-        T: AsLink,
-    {
-        // safety: batches are only accessed by the current thread
+        // Safety: batches are only accessed by the current thread
         let batch = unsafe { &mut *self.batches.load().get() };
 
-        // safety: `ptr` is guaranteed to be a valid pointer that can be cast to a node
-        let node = UnsafeCell::raw_get(ptr.cast::<UnsafeCell<Node>>());
+        // Store the reclaim function
+        // Safety: header is valid
+        unsafe { (*header).set_reclaim(reclaim) };
 
-        // any other thread with a reference to the pointer only has a shared
-        // reference to the UnsafeCell<Node>, which is allowed to alias. the caller
-        // guarantees that the same pointer is not retired twice, so we can safely write
-        // to the node here
-        unsafe { (*node).reclaim = reclaim }
+        let first = batch.first.load(Ordering::Relaxed);
 
-        // add the node to the list
-        if batch.head.is_null() {
-            batch.tail = node;
-            // implicit node.batch.ref_count = 0
+        if first.is_null() {
+            // This is the REFS node (first in batch)
+            batch.refs.store(header, Ordering::Relaxed);
+            // Safety: header is valid
+            unsafe { (*header).set_refc(REFC_PROTECT) };
+            // min_birth initialized from this node's birth
         } else {
-            // the TAIL node stores the minimum epoch of the batch. if a thread is active
-            // in the minimum birth era, it has access to at least one of the nodes in the
-            // batch and must be tracked.
-            //
-            // if epoch tracking is disabled this will always be false (0 > 0).
+            // This is a SLOT node
+            let refs = batch.refs.load(Ordering::Relaxed);
+            // Safety: batch.refs is valid, header is valid
             unsafe {
-                if (*batch.tail).reservation.min_epoch > (*node).reservation.birth_epoch {
-                    (*batch.tail).reservation.min_epoch = (*node).reservation.birth_epoch;
+                let refs_birth = (*refs).birth();
+                let node_birth = (*header).birth();
+
+                // Track minimum birth era in the batch
+                if refs_birth > node_birth {
+                    (*refs).set_birth(node_birth);
                 }
-            }
 
-            // safety: same as the write to `node` above
-            unsafe {
-                // the batch link of a SLOT node points to the tail
-                (*node).batch_link = batch.tail;
-
-                // insert this node into the batch
-                (*node).batch.next = batch.head;
+                // Link into batch
+                (*header).set_blink(refs); // SLOT points to REFS
+                (*header).set_bnext(first); // Next in batch list
             }
         }
 
-        batch.head = node;
-        batch.size += 1;
+        batch.first.store(header, Ordering::Relaxed);
+        batch.counter += 1;
 
-        // attempt to retire the batch if we have enough nodes
-        if batch.size % self.batch_size == 0 {
+        // Dynamic batching: try to retire periodically
+        if batch.counter % self.retire_freq == 0 {
+            let refs = batch.refs.load(Ordering::Relaxed);
+            let first = batch.first.load(Ordering::Relaxed);
+            // Point REFS.blink to first SLOT
+            // Safety: batch.refs is valid
+            unsafe { (*refs).set_blink(first) };
             self.try_retire(batch);
         }
     }
 
-    // Attempt to retire nodes in the current thread's batch.
-    pub fn try_retire_batch(&self) {
-        // safety: batches are only accessed by the current thread
-        unsafe { self.try_retire(&mut *self.batches.load().get()) }
-    }
-
-    // Attempt to retire nodes in this batch.
-    //
-    // Note that if a guard on the current thread is active, the batch will also be added to it's reservation
-    // list for deferred reclamation.
+    /// Attempt to retire nodes in the batch.
+    ///
+    /// This is the core retirement algorithm from the paper.
     pub fn try_retire(&self, batch: &mut Batch) {
-        // establish a total order between the retirement of nodes in this batch and stores
-        // marking a thread as active (or active in an epoch):
-        // - if the store comes first, we will see that the thread is active
-        // - if this fence comes first, the thread will see the new values of any pointers
-        //   in this batch.
-        //
-        // this fence also establishes synchronizes with the fence run when a thread is created:
-        // - if our fence comes first, they will see the new values of any pointers in this batch
-        // - if their fence comes first, we will see the new thread
+        // SeqCst fence establishes total order with pin operations
         atomic::fence(Ordering::SeqCst);
 
-        // if there are not enough nodes in this batch for active threads, we have to try again later
-        //
-        // relaxed: the fence above already ensures that we see any threads that might
-        // have access to any pointers in this batch. any other threads that were created
-        // after it will see their new values.
-        if batch.head.is_null() || batch.size <= self.reservations.threads.load(Ordering::Relaxed) {
+        let first = batch.first.load(Ordering::Relaxed);
+        if first.is_null() {
             return;
         }
 
-        // safety: we made sure the batch is not empty
-        unsafe { (*batch.tail).batch_link = batch.head }
+        // Check if we have enough nodes for active threads
+        let thread_count = self.reservations.threads.load(Ordering::Relaxed);
+        if batch.counter <= thread_count {
+            return;
+        }
 
-        // safety: TAIL nodes always have `min_epoch` initialized
-        let min_epoch = unsafe { (*batch.tail).reservation.min_epoch };
-        let current_reservation = self.reservations.load();
+        let refs = batch.refs.load(Ordering::Relaxed);
 
-        let mut last = batch.head;
+        // Safety: batch is not empty
+        let min_birth = unsafe { (*refs).birth() };
+        let mut last = first;
 
-        // record all active threads
-        //
-        // we need to do this in a separate step before actually retiring to
-        // make sure we have enough reservation nodes, as the number of threads can grow
+        // First pass: find slots that need nodes and record them
         for reservation in self.reservations.iter() {
-            // if this thread is inactive, we can skip it
-            //
-            // relaxed: see the acquire fence below
-            if reservation.head.load(Ordering::Relaxed) == Node::INACTIVE {
-                continue;
-            }
+            for slot in &reservation.slots {
+                // Skip inactive slots
+                if slot.list.load(Ordering::Relaxed) == INVPTR {
+                    continue;
+                }
 
-            // if this thread's epoch is behind the earliest birth epoch in this batch
-            // we can skip it, as there is no way it could have accessed any of the pointers
-            // in this batch. we make sure never to skip the current thread even if it's epoch
-            // is behind because it may still have access to the pointer (because it's the
-            // thread that allocated it). the current thread is only skipped if there is no
-            // active guard.
-            //
-            // relaxed: if the epoch is behind there is nothing to synchronize with, and
-            // we already ensured we will see it's relevant epoch with the seqcst fence
-            // above
-            //
-            // if epoch tracking is disabled this is always false (0 < 0)
-            if !ptr::eq(reservation, current_reservation)
-                && reservation.epoch.load(Ordering::Relaxed) < min_epoch
-            {
-                continue;
-            }
+                // Skip slots with era behind batch's minimum birth
+                if slot.era.load(Ordering::Relaxed) < min_birth {
+                    continue;
+                }
 
-            // we don't have enough nodes to insert into the reservation lists
-            // of all active threads, try again later
-            if last == batch.tail {
-                return;
-            }
+                // Check if we have enough nodes
+                if last == refs {
+                    return; // Not enough nodes, try later
+                }
 
-            // temporarily store this thread's list in a node in our batch
-            //
-            // safety: we checked that this is not the last node in the batch list above,
-            // and all nodes in a batch are valid
-            unsafe {
-                (*last).reservation.head = &reservation.head;
-                last = (*last).batch.next;
+                // Record slot for second pass
+                // Safety: last is valid, slot is valid
+                unsafe {
+                    (*last).set_slot(slot as *const _ as *const ());
+                    last = (*last).bnext();
+                }
             }
         }
 
-        // for any inactive threads we skipped above, synchronize with `leave` to ensure
-        // any accesses happen-before we retire. we ensured with the seqcst fence above
-        // that the next time the thread becomes active it will see the new values of any
-        // pointers in this batch.
+        // Acquire fence pairs with release in slot updates
         atomic::fence(Ordering::Acquire);
 
-        // add the batch to all active thread's reservation lists
-        let mut active = 0;
-        let mut curr = batch.head;
+        // Second pass: attach nodes to reservation lists
+        let mut curr = first;
+        // Start with negative protection value (will be added to refc which has REFC_PROTECT)
+        // Use wrapping negation to handle the large value
+        let mut active_count: i64 = (REFC_PROTECT as i64).wrapping_neg();
 
         while curr != last {
-            // safety: all nodes in the batch are valid, and we just initialized `reservation.head`
-            // for all nodes until `last` in the loop above
-            let head = unsafe { &*(*curr).reservation.head };
-
-            // acquire:
-            // - if the thread became inactive, synchronize with `leave` to ensure any accesses
-            //   happen-before we retire
-            // - if the thread is active, acquire any reservation nodes added by a concurrent call
-            //   to `retire`
-            let mut prev = head.load(Ordering::Acquire);
+            // Safety: slot was set in first pass
+            let slot = unsafe { &*((*curr).slot() as *const Reservation) };
 
             loop {
-                // the thread became inactive, skip it
-                //
-                // as long as the thread became inactive at some point after we verified it was
-                // active, it can no longer access any pointers in this batch. the next time it
-                // becomes active it will load the new pointer values due to the seqcst fence above
-                if prev == Node::INACTIVE {
+                // Acquire: get current list head
+                let prev = slot.list.load(Ordering::Acquire);
+
+                // Thread became inactive, skip
+                if prev == INVPTR {
                     break;
                 }
 
-                // relaxed: acq/rel synchronization is provided by `head`
-                unsafe { (*curr).reservation.next.store(prev, Ordering::Relaxed) }
+                // Set next pointer for reservation list
+                // Safety: curr is valid
+                unsafe {
+                    (*curr).store_next(prev, Ordering::Relaxed);
+                }
 
-                // release: release the new reservation nodes
-                match head.compare_exchange_weak(prev, curr, Ordering::Release, Ordering::Relaxed) {
+                // Release: publish new head
+                match slot.list.compare_exchange_weak(
+                    prev,
+                    curr,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                ) {
                     Ok(_) => {
-                        active += 1;
+                        active_count += 1;
                         break;
                     }
-                    // lost the race to another thread, retry
-                    Err(found) => {
-                        // acquire the new reservation loads
+                    Err(_) => {
+                        // Lost race, acquire new head and retry
                         atomic::fence(Ordering::Acquire);
-                        prev = found;
                         continue;
                     }
                 }
             }
 
-            curr = unsafe { (*curr).batch.next };
+            // Safety: curr is valid
+            curr = unsafe { (*curr).bnext() };
         }
 
-        // safety: the TAIL node stores the reference count
-        let ref_count = unsafe { &(*batch.tail).batch.ref_count };
+        // Update reference count
+        // Safety: refs node holds the reference count
+        // Safety: refs is valid
+        unsafe {
+            let refc = (*refs).refc();
+            let prev = refc.fetch_add(active_count as u64, Ordering::Release);
+            let new_count = (prev as i64).wrapping_add(active_count);
 
-        // release: if we don't free the list, release the batch to the thread that will
-        if ref_count
-            .fetch_add(active, Ordering::Release)
-            .wrapping_add(active)
-            == 0
-        {
-            // ensure any access of the data in the list happens-before we free the list
-            atomic::fence(Ordering::Acquire);
-
-            // safety: the reference count is 0, meaning that either no threads were active,
-            // or they have all already decremented the count
-            unsafe { Collector::free_list(batch.tail) }
+            if new_count == 0 {
+                // All threads have traversed, free the batch
+                atomic::fence(Ordering::Acquire);
+                self.free_batch(refs);
+            }
         }
 
-        // reset the batch
-        batch.head = ptr::null_mut();
-        batch.size = 0;
+        // Reset batch
+        batch.first.store(ptr::null_mut(), Ordering::Relaxed);
+        batch.counter = 0;
     }
 
-    // Traverse the reservation list, decrementing the refernce count of each batch
-    //
-    // # Safety
-    //
-    // `list` must be a valid reservation list
-    unsafe fn traverse(mut list: *mut Node) {
-        loop {
+    /// Force retirement of current batch.
+    pub fn flush(&self) {
+        // Safety: batches are only accessed by current thread
+        let batch = unsafe { &mut *self.batches.load().get() };
+
+        let first = batch.first.load(Ordering::Relaxed);
+        if !first.is_null() {
+            let refs = batch.refs.load(Ordering::Relaxed);
+            // Safety: batch.refs is valid when batch.first is not null
+            unsafe {
+                (*refs).set_blink(first);
+            }
+            self.try_retire(batch);
+        }
+    }
+
+    /// Traverse a reservation list, decrementing reference counts.
+    ///
+    /// # Safety
+    ///
+    /// `list` must be a valid reservation list head.
+    unsafe fn traverse(&self, mut list: *mut Header) {
+        while !list.is_null() {
             let curr = list;
 
-            if curr.is_null() {
-                break;
-            }
+            // Get next before we potentially free this node
+            // Safety: curr is valid
+            list = unsafe { (*curr).load_next(Ordering::Relaxed) };
 
-            // safety: `curr` is a valid link in the list
-            //
-            // relaxed: any reservation nodes were acquired when we loaded `head`
-            list = unsafe { (*curr).reservation.next.load(Ordering::Relaxed) };
-            let tail = unsafe { (*curr).batch_link };
+            // Get the REFS node for this batch
+            // Safety: curr is valid
+            let refs = unsafe { (*curr).blink() };
 
-            // safety: TAIL nodes store the reference count of the batch
-            unsafe {
-                // release: if we don't free the list, release any access of the batch to the thread
-                // that will
-                if (*tail).batch.ref_count.fetch_sub(1, Ordering::Release) == 1 {
-                    // ensure any access of the data in the list happens-before we free the list
-                    atomic::fence(Ordering::Acquire);
-
-                    // safety: we have the last reference to the batch
-                    Collector::free_list(tail)
-                }
+            // Decrement reference count
+            // Safety: refs is valid
+            let refc = unsafe { (*refs).refc() };
+            if refc.fetch_sub(1, Ordering::Release) == 1 {
+                // Last reference, acquire to synchronize with other threads
+                atomic::fence(Ordering::Acquire);
+                // Safety: refs is valid, batch has refcount 0
+                unsafe { self.free_batch(refs) };
             }
         }
     }
 
-    // Free a reservation list.
-    //
-    // # Safety
-    //
-    // - `list` must be the last reference to the TAIL node of the batch.
-    // - The reference count must be zero
-    unsafe fn free_list(list: *mut Node) {
-        // safety: `list` is a valid pointer
-        let mut list = unsafe { (*list).batch_link };
+    /// Free all nodes in a batch.
+    ///
+    /// # Safety
+    ///
+    /// - `refs` must be the REFS node of a batch with reference count 0
+    /// - All nodes in the batch must be valid
+    unsafe fn free_batch(&self, refs: *mut Header) {
+        // REFS.blink points to first SLOT (or back to REFS for single-node batch)
+        // Safety: refs is valid
+        let mut node = unsafe { (*refs).blink() };
 
         loop {
-            let node = list;
+            let curr = node;
 
-            unsafe {
-                list = (*node).batch.next;
-                ((*node).reclaim)(node.cast::<Link>());
-            }
+            // Get next node in batch before freeing
+            // For REFS node, bnext is actually refc which should be 0 (null pointer)
+            // Safety: curr is valid
+            node = unsafe { (*curr).bnext() };
 
-            // if `node` is the TAIL node, then `node.batch.next` will interpret the
-            // 0 in `node.batch.ref_count` as a null pointer, indicating that we have
-            // freed the last node in the list
-            if list.is_null() {
+            // Call the reclaim function
+            // Safety: curr is valid
+            let reclaim = unsafe { (*curr).reclaim_fn() };
+            // Use raw pointer helper with provenance from curr
+            let data_ptr = unsafe { Header::data_ptr_from_header::<u8>(curr) };
+            // Safety: reclaim was set correctly for this data type
+            unsafe { reclaim(data_ptr) };
+
+            // REFS node is last (its bnext/refc is 0 = null)
+            if node.is_null() {
                 break;
             }
         }
     }
 }
 
-impl Drop for Collector {
+impl<const MAX_IDX: usize> Default for Collector<MAX_IDX> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const MAX_IDX: usize> Drop for Collector<MAX_IDX> {
     fn drop(&mut self) {
-        for batch in self.batches.iter() {
-            // safety: We have &mut self
-            let batch = unsafe { &mut *batch.get() };
+        // Free any remaining batches
+        for batch_cell in self.batches.iter() {
+            // Safety: we have &mut self
+            let batch = unsafe { &mut *batch_cell.get() };
 
-            if !batch.head.is_null() {
-                // safety: batch.head is not null, meaning that `batch.tail` is valid
+            let first = batch.first.load(Ordering::Relaxed);
+            if !first.is_null() {
+                let refs = batch.refs.load(Ordering::Relaxed);
                 unsafe {
-                    // `free_list` expects the batch link to point to the head of the list
-                    //
-                    // usually this is done in `retire`
-                    (*batch.tail).batch_link = batch.head;
-
-                    // `free_list` expects the tail node's link to be null. usually this is
-                    // implied by the reference count field in the union being zero, but that
-                    // might not be the case here, so we have to set it manually
-                    (*batch.tail).batch.next = ptr::null_mut();
+                    // Set up blink for free_batch
+                    (*refs).set_blink(first);
+                    // Set bnext of refs to null to terminate
+                    (*refs).set_bnext(ptr::null_mut());
+                    self.free_batch(refs);
                 }
-
-                // safety: We have &mut self
-                unsafe { Collector::free_list(batch.tail) }
             }
         }
     }
 }
 
-// A node is attached to every allocated object
-//
-// There are two types of nodes:
-// - TAIL: the first node added to the batch (tail of the list), holds the reference count
-// - SLOT: everyone else
-pub struct Node {
-    // TAIL: pointer to the head of the list
-    // SLOT: pointer to TAIL
-    batch_link: *mut Node,
-    // User provided drop glue
-    reclaim: unsafe fn(*mut Link),
-    // unions for different phases of a node's lifetime
-    batch: BatchNode,
-    reservation: ReservationNode,
-}
-
-#[repr(C)]
-union ReservationNode {
-    // SLOT (after retiring): next node in the reservation list
-    next: ManuallyDrop<AtomicPtr<Node>>,
-    // SLOT (while retiring): temporary location for an active reservation list
-    head: *const AtomicPtr<Node>,
-    // TAIL: minimum epoch of the batch
-    min_epoch: u64,
-    // Before retiring: the epoch this node was created in
-    birth_epoch: u64,
-}
-
-#[repr(C)]
-union BatchNode {
-    // SLOT: next node in the batch
-    next: *mut Node,
-    // TAIL: reference count of the batch
-    ref_count: ManuallyDrop<AtomicUsize>,
-}
-
-impl Node {
-    // Represents an inactive thread
-    //
-    // While null indicates an empty list, INACTIVE indicates the thread has no active
-    // guards and is not accessing any nodes.
-    pub const INACTIVE: *mut Node = -1_isize as usize as _;
-}
-
-// A per-thread reservation list
-#[repr(C)]
+/// Per-slot reservation state.
 struct Reservation {
-    // The head of the list
-    head: AtomicPtr<Node>,
-    // The epoch this thread last accessed a pointer in
-    epoch: AtomicU64,
-    // the number of active guards for this thread
+    /// Head of the reservation list.
+    /// - INVPTR: slot is inactive
+    /// - null: slot is active, list is empty
+    /// - other: slot is active, points to first node
+    list: AtomicPtr<Header>,
+
+    /// Era this slot last accessed a pointer in.
+    era: AtomicU64,
+
+    /// Number of active guards for this slot (for reentrancy).
     guards: Cell<u64>,
 }
 
 impl Default for Reservation {
     fn default() -> Self {
-        Reservation {
-            head: AtomicPtr::new(Node::INACTIVE),
-            epoch: AtomicU64::new(0),
+        Self {
+            list: AtomicPtr::new(INVPTR),
+            era: AtomicU64::new(0),
             guards: Cell::new(0),
         }
     }
 }
 
-// A batch of nodes waiting to be retired
-pub struct Batch {
-    // Head the batch
-    head: *mut Node,
-    // Tail of the batch (TAIL node)
-    tail: *mut Node,
-    // The number of nodes in this batch
-    size: usize,
+/// Per-thread array of reservation slots.
+struct Reservations<const MAX_IDX: usize> {
+    slots: [Reservation; MAX_IDX],
 }
 
-impl Default for Batch {
+impl<const MAX_IDX: usize> Default for Reservations<MAX_IDX> {
     fn default() -> Self {
-        Batch {
-            head: ptr::null_mut(),
-            tail: ptr::null_mut(),
-            size: 0,
+        Self {
+            slots: std::array::from_fn(|_| Reservation::default()),
         }
     }
 }
 
+/// A batch of nodes waiting to be retired.
+///
+/// Uses AtomicPtr to ensure pointer provenance is preserved through
+/// ThreadLocal/UnsafeCell storage. Since Batch is only accessed by
+/// one thread, we use relaxed ordering everywhere.
+pub struct Batch {
+    /// Head of the batch (most recently added node).
+    first: AtomicPtr<Header>,
+
+    /// REFS node (first node added, holds reference count).
+    refs: AtomicPtr<Header>,
+
+    /// Number of nodes in the batch.
+    counter: usize,
+}
+
+impl Default for Batch {
+    fn default() -> Self {
+        Self {
+            first: AtomicPtr::new(ptr::null_mut()),
+            refs: AtomicPtr::new(ptr::null_mut()),
+            counter: 0,
+        }
+    }
+}
+
+// Safety: Batch contains atomic pointers but is only accessed by one thread
 unsafe impl Send for Batch {}
 unsafe impl Sync for Batch {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_collector_creation() {
+        let collector = Collector::<2>::new();
+        assert!(collector.current_era() >= 1);
+    }
+
+    #[test]
+    fn test_era_advancement() {
+        let collector = Collector::<2>::with_config(
+            NonZeroU64::new(2), // Advance every 2 allocations
+            10,
+        );
+
+        let era1 = collector.alloc_era();
+        let _era2 = collector.alloc_era();
+        let era3 = collector.alloc_era();
+
+        // Era should advance after 2 allocations
+        assert!(era3 > era1);
+    }
+
+    #[test]
+    fn test_pin_unpin() {
+        let collector = Collector::<2>::new();
+
+        collector.pin(0);
+        collector.pin(0); // Reentrant
+        collector.unpin(0);
+        collector.unpin(0);
+    }
+
+    #[test]
+    fn test_reservation_initial_state() {
+        let reservation = Reservation::default();
+        assert_eq!(reservation.list.load(Ordering::Relaxed), INVPTR);
+        assert_eq!(reservation.era.load(Ordering::Relaxed), 0);
+        assert_eq!(reservation.guards.get(), 0);
+    }
+
+    /// Test that header->data_ptr conversion preserves provenance
+    #[test]
+    fn test_header_data_ptr_provenance() {
+        use crate::crystalline_box::CrystallineBox;
+
+        // Allocate a value
+        let boxed = CrystallineBox::new(42u64, 0);
+        let data_ptr = boxed.into_raw();
+
+        // Compute header from data
+        let header = unsafe { Header::from_data_ptr(data_ptr) };
+
+        // Store in an AtomicPtr (simulating batch storage)
+        let stored = AtomicPtr::new(header);
+
+        // Load back
+        let recovered = stored.load(Ordering::Relaxed);
+
+        // Compute data pointer from recovered header
+        let data_ptr2 = unsafe { Header::data_ptr_from_header::<u64>(recovered) };
+
+        // This should work - read the value
+        let value = unsafe { *data_ptr2 };
+        assert_eq!(value, 42);
+
+        // Cleanup: reconstruct the box and drop it
+        unsafe {
+            ptr::drop_in_place(data_ptr2);
+            crate::crystalline_box::dealloc_raw(data_ptr2);
+        }
+    }
+
+    /// Test that the batch chain with blink and bnext preserves provenance
+    #[test]
+    fn test_batch_chain_provenance() {
+        use crate::crystalline_box::CrystallineBox;
+        use std::cell::UnsafeCell;
+
+        // Allocate two values
+        let box1 = CrystallineBox::new(11u64, 0);
+        let data1 = box1.into_raw();
+        let header1 = unsafe { Header::from_data_ptr(data1) };
+
+        let box2 = CrystallineBox::new(22u64, 0);
+        let data2 = box2.into_raw();
+        let header2 = unsafe { Header::from_data_ptr(data2) };
+
+        // Use UnsafeCell to simulate ThreadLocal storage
+        let batch = UnsafeCell::new(Batch::default());
+
+        // Store headers through UnsafeCell (like real code)
+        unsafe {
+            let b = &mut *batch.get();
+            b.first.store(header2, Ordering::Relaxed);
+            b.refs.store(header1, Ordering::Relaxed);
+
+            // Link them
+            (*header2).set_blink(header1);
+            (*header2).set_bnext(header1);
+
+            // Set refs.blink to point to first
+            let refs = b.refs.load(Ordering::Relaxed);
+            let first = b.first.load(Ordering::Relaxed);
+            (*refs).set_blink(first);
+            (*refs).set_bnext(ptr::null_mut());
+        }
+
+        // Simulate free_batch iteration - load from UnsafeCell
+        let refs = unsafe { (*batch.get()).refs.load(Ordering::Relaxed) };
+        let mut node = unsafe { (*refs).blink() };
+
+        while !node.is_null() {
+            let curr = node;
+            node = unsafe { (*curr).bnext() };
+
+            // This is the critical part - compute data_ptr and use it
+            let data_ptr = unsafe { Header::data_ptr_from_header::<u64>(curr) };
+            let value = unsafe { *data_ptr };
+
+            // Verify we can read correct values
+            if curr == header2 {
+                assert_eq!(value, 22);
+            } else if curr == header1 {
+                assert_eq!(value, 11);
+            }
+
+            // Simulate reclaim
+            unsafe {
+                ptr::drop_in_place(data_ptr);
+                crate::crystalline_box::dealloc_raw(data_ptr);
+            }
+        }
+    }
+
+    /// Test using actual ThreadLocal (like real code)
+    #[test]
+    fn test_batch_with_threadlocal() {
+        use crate::crystalline_box::CrystallineBox;
+        use crate::tls::ThreadLocal;
+        use std::cell::UnsafeCell;
+
+        // Create ThreadLocal storage
+        let batches: ThreadLocal<UnsafeCell<Batch>> = ThreadLocal::with_capacity(4);
+
+        // Allocate two values
+        let box1 = CrystallineBox::new(11u64, 0);
+        let data1 = box1.into_raw();
+        let header1 = unsafe { Header::from_data_ptr(data1) };
+
+        let box2 = CrystallineBox::new(22u64, 0);
+        let data2 = box2.into_raw();
+        let header2 = unsafe { Header::from_data_ptr(data2) };
+
+        // Store headers through ThreadLocal (like real code)
+        unsafe {
+            let b = &mut *batches.load().get();
+            b.first.store(header2, Ordering::Relaxed);
+            b.refs.store(header1, Ordering::Relaxed);
+
+            // Link them
+            (*header2).set_blink(header1);
+            (*header2).set_bnext(header1);
+
+            // Set refs.blink to point to first
+            let refs = b.refs.load(Ordering::Relaxed);
+            let first = b.first.load(Ordering::Relaxed);
+            (*refs).set_blink(first);
+            (*refs).set_bnext(ptr::null_mut());
+        }
+
+        // Simulate free_batch iteration - load from ThreadLocal
+        let refs = unsafe { (*batches.load().get()).refs.load(Ordering::Relaxed) };
+        let mut node = unsafe { (*refs).blink() };
+
+        while !node.is_null() {
+            let curr = node;
+            node = unsafe { (*curr).bnext() };
+
+            // This is the critical part - compute data_ptr and use it
+            let data_ptr = unsafe { Header::data_ptr_from_header::<u64>(curr) };
+            let value = unsafe { *data_ptr };
+
+            // Verify we can read correct values
+            if curr == header2 {
+                assert_eq!(value, 22);
+            } else if curr == header1 {
+                assert_eq!(value, 11);
+            }
+
+            // Simulate reclaim
+            unsafe {
+                ptr::drop_in_place(data_ptr);
+                crate::crystalline_box::dealloc_raw(data_ptr);
+            }
+        }
+    }
+
+    /// Test using Collector's batches via a helper function
+    #[test]
+    fn test_collector_batches_via_fn() {
+        use crate::crystalline_box::CrystallineBox;
+
+        let collector = Collector::<2>::with_config(None, 100);
+
+        let box1 = CrystallineBox::new(111u64, 0);
+        let data1 = box1.into_raw();
+        let header1 = unsafe { Header::from_data_ptr(data1) };
+
+        let box2 = CrystallineBox::new(222u64, 0);
+        let data2 = box2.into_raw();
+        let header2 = unsafe { Header::from_data_ptr(data2) };
+
+        // Helper function that mimics retire() but is simpler
+        unsafe fn store_first(collector: &Collector<2>, header: *mut Header) {
+            unsafe {
+                let batch = &mut *collector.batches.load().get();
+                (*header).set_reclaim(|_| {});
+                batch.refs.store(header, Ordering::Relaxed);
+                (*header).set_refc(REFC_PROTECT);
+                batch.first.store(header, Ordering::Relaxed);
+            }
+        }
+
+        unsafe fn store_second(collector: &Collector<2>, header: *mut Header) {
+            unsafe {
+                let batch = &mut *collector.batches.load().get();
+                (*header).set_reclaim(|_| {});
+                let first = batch.first.load(Ordering::Relaxed);
+                let refs = batch.refs.load(Ordering::Relaxed);
+                (*header).set_blink(refs);
+                (*header).set_bnext(first);
+                batch.first.store(header, Ordering::Relaxed);
+            }
+        }
+
+        // Call through helper functions (like retire does)
+        unsafe {
+            store_first(&collector, header1);
+            store_second(&collector, header2);
+        }
+    }
+
+    /// Test that exactly mimics retire() including birth era comparison
+    #[test]
+    fn test_exact_retire_mimic() {
+        use crate::crystalline_box::CrystallineBox;
+
+        let collector = Collector::<2>::with_config(None, 100);
+
+        let box1 = CrystallineBox::new(111u64, 0);
+        let data1 = box1.into_raw();
+        let header1 = unsafe { Header::from_data_ptr(data1) };
+
+        let box2 = CrystallineBox::new(222u64, 0);
+        let data2 = box2.into_raw();
+        let header2 = unsafe { Header::from_data_ptr(data2) };
+
+        unsafe fn my_reclaim(data: *mut u8) {
+            unsafe {
+                let ptr = data as *mut u64;
+                ptr::drop_in_place(ptr);
+                crate::crystalline_box::dealloc_raw(ptr);
+            }
+        }
+
+        // Exactly mimic retire() for header1
+        unsafe {
+            let batch = &mut *collector.batches.load().get();
+
+            (*header1).set_reclaim(my_reclaim);
+
+            let first = batch.first.load(Ordering::Relaxed);
+
+            if first.is_null() {
+                // This is the REFS node
+                batch.refs.store(header1, Ordering::Relaxed);
+                (*header1).set_refc(REFC_PROTECT);
+            }
+
+            batch.first.store(header1, Ordering::Relaxed);
+            batch.counter += 1;
+        }
+
+        // Exactly mimic retire() for header2
+        unsafe {
+            let batch = &mut *collector.batches.load().get();
+
+            (*header2).set_reclaim(my_reclaim);
+
+            let first = batch.first.load(Ordering::Relaxed);
+
+            if first.is_null() {
+                unreachable!();
+            } else {
+                // This is a SLOT node
+                let refs = batch.refs.load(Ordering::Relaxed);
+
+                let refs_birth = (*refs).birth();
+                let node_birth = (*header2).birth();
+
+                if refs_birth > node_birth {
+                    (*refs).set_birth(node_birth);
+                }
+
+                (*header2).set_blink(refs);
+                (*header2).set_bnext(first);
+            }
+
+            batch.first.store(header2, Ordering::Relaxed);
+            batch.counter += 1;
+        }
+
+        // Setup for free (like try_retire does)
+        unsafe {
+            let batch = &mut *collector.batches.load().get();
+            let refs = batch.refs.load(Ordering::Relaxed);
+            let first = batch.first.load(Ordering::Relaxed);
+            (*refs).set_blink(first);
+            (*refs).set_refc(0);
+        }
+
+        // Free batch - USING DIRECT DEALLOC (not reclaim_fn)
+        unsafe {
+            let batch = &*collector.batches.load().get();
+            let refs = batch.refs.load(Ordering::Relaxed);
+            let mut node = (*refs).blink();
+
+            while !node.is_null() {
+                let curr = node;
+                node = (*curr).bnext();
+
+                // Direct dealloc instead of reclaim_fn
+                let data_ptr = Header::data_ptr_from_header::<u64>(curr);
+                ptr::drop_in_place(data_ptr);
+                crate::crystalline_box::dealloc_raw(data_ptr);
+            }
+
+            // Clear batch
+            let batch = &mut *collector.batches.load().get();
+            batch.first.store(ptr::null_mut(), Ordering::Relaxed);
+        }
+    }
+
+    /// Test that mimics exact retire flow but uses reclaim_fn
+    #[test]
+    fn test_exact_retire_with_reclaim_fn() {
+        use crate::crystalline_box::CrystallineBox;
+
+        let collector = Collector::<2>::with_config(None, 100);
+
+        let box1 = CrystallineBox::new(111u64, 0);
+        let data1 = box1.into_raw();
+        let header1 = unsafe { Header::from_data_ptr(data1) };
+
+        let box2 = CrystallineBox::new(222u64, 0);
+        let data2 = box2.into_raw();
+        let header2 = unsafe { Header::from_data_ptr(data2) };
+
+        unsafe fn my_reclaim(data: *mut u8) {
+            unsafe {
+                let ptr = data as *mut u64;
+                ptr::drop_in_place(ptr);
+                crate::crystalline_box::dealloc_raw(ptr);
+            }
+        }
+
+        // Same setup as test_exact_retire_mimic
+        unsafe {
+            let batch = &mut *collector.batches.load().get();
+            (*header1).set_reclaim(my_reclaim);
+            batch.refs.store(header1, Ordering::Relaxed);
+            (*header1).set_refc(REFC_PROTECT);
+            batch.first.store(header1, Ordering::Relaxed);
+        }
+
+        unsafe {
+            let batch = &mut *collector.batches.load().get();
+            (*header2).set_reclaim(my_reclaim);
+            let first = batch.first.load(Ordering::Relaxed);
+            let refs = batch.refs.load(Ordering::Relaxed);
+            (*header2).set_blink(refs);
+            (*header2).set_bnext(first);
+            batch.first.store(header2, Ordering::Relaxed);
+        }
+
+        unsafe {
+            let batch = &mut *collector.batches.load().get();
+            let refs = batch.refs.load(Ordering::Relaxed);
+            let first = batch.first.load(Ordering::Relaxed);
+            (*refs).set_blink(first);
+            (*refs).set_refc(0);
+        }
+
+        // Free batch - USING RECLAIM_FN
+        unsafe {
+            let batch = &*collector.batches.load().get();
+            let refs = batch.refs.load(Ordering::Relaxed);
+            let mut node = (*refs).blink();
+
+            while !node.is_null() {
+                let curr = node;
+                node = (*curr).bnext();
+
+                // Use reclaim_fn like the actual code
+                let reclaim_fn = (*curr).reclaim_fn();
+                let data_ptr = Header::data_ptr_from_header::<u8>(curr);
+                reclaim_fn(data_ptr);
+            }
+
+            let batch = &mut *collector.batches.load().get();
+            batch.first.store(ptr::null_mut(), Ordering::Relaxed);
+        }
+    }
+
+    /// Test using Collector's batches directly without retire()
+    #[test]
+    fn test_collector_batches_direct() {
+        use crate::crystalline_box::CrystallineBox;
+
+        let collector = Collector::<2>::with_config(None, 100);
+
+        let box1 = CrystallineBox::new(111u64, 0);
+        let data1 = box1.into_raw();
+        let header1 = unsafe { Header::from_data_ptr(data1) };
+
+        let box2 = CrystallineBox::new(222u64, 0);
+        let data2 = box2.into_raw();
+        let header2 = unsafe { Header::from_data_ptr(data2) };
+
+        // Access batch directly from collector (not through retire)
+        unsafe {
+            let batch = &mut *collector.batches.load().get();
+
+            (*header1).set_reclaim(|_| {});
+            batch.refs.store(header1, Ordering::Relaxed);
+            (*header1).set_refc(REFC_PROTECT);
+            batch.first.store(header1, Ordering::Relaxed);
+        }
+
+        unsafe {
+            let batch = &mut *collector.batches.load().get();
+            (*header2).set_reclaim(|_| {});
+            let first = batch.first.load(Ordering::Relaxed);
+            let refs = batch.refs.load(Ordering::Relaxed);
+            (*header2).set_blink(refs);
+            (*header2).set_bnext(first);
+            batch.first.store(header2, Ordering::Relaxed);
+        }
+
+        unsafe {
+            let batch = &mut *collector.batches.load().get();
+            let refs = batch.refs.load(Ordering::Relaxed);
+            let first = batch.first.load(Ordering::Relaxed);
+            (*refs).set_blink(first);
+            (*refs).set_refc(0);
+        }
+
+        // Free batch
+        unsafe {
+            let batch = &*collector.batches.load().get();
+            let refs = batch.refs.load(Ordering::Relaxed);
+            let mut node = (*refs).blink();
+
+            while !node.is_null() {
+                let curr = node;
+                node = (*curr).bnext();
+
+                let data_ptr = Header::data_ptr_from_header::<u64>(curr);
+                ptr::drop_in_place(data_ptr);
+                crate::crystalline_box::dealloc_raw(data_ptr);
+            }
+
+            // Clear batch so drop doesn't try to free again
+            let batch = &mut *collector.batches.load().get();
+            batch.first.store(ptr::null_mut(), Ordering::Relaxed);
+        }
+    }
+
+    /// Test retire but skip try_retire, manually call free_batch
+    #[test]
+    fn test_retire_then_manual_free() {
+        use crate::crystalline_box::CrystallineBox;
+
+        // Create collector with HIGH retire frequency so try_retire is NOT called
+        let collector = Collector::<2>::with_config(None, 100);
+
+        let box1 = CrystallineBox::new(111u64, 0);
+        let data1 = box1.into_raw();
+        let header1 = unsafe { Header::from_data_ptr(data1) };
+
+        let box2 = CrystallineBox::new(222u64, 0);
+        let data2 = box2.into_raw();
+        let header2 = unsafe { Header::from_data_ptr(data2) };
+
+        unsafe fn reclaim(data: *mut u8) {
+            let ptr = data as *mut u64;
+            unsafe {
+                ptr::drop_in_place(ptr);
+                crate::crystalline_box::dealloc_raw(ptr);
+            }
+        }
+
+        // Retire both nodes (try_retire won't be called because retire_freq is 100)
+        unsafe {
+            collector.retire(header1, reclaim);
+            collector.retire(header2, reclaim);
+        }
+
+        // Manually set up for free_batch and call it
+        unsafe {
+            let batch = &mut *collector.batches.load().get();
+            let refs = batch.refs.load(Ordering::Relaxed);
+            let first = batch.first.load(Ordering::Relaxed);
+            (*refs).set_blink(first);
+            (*refs).set_refc(0); // Reduce refc like try_retire does
+            collector.free_batch(refs);
+
+            // Clear batch so drop doesn't try to free again
+            batch.first.store(ptr::null_mut(), Ordering::Relaxed);
+        }
+    }
+
+    /// Test actual retire/try_retire/free_batch flow
+    #[test]
+    fn test_actual_retire_flow() {
+        use crate::crystalline_box::CrystallineBox;
+
+        // Create collector with low retire frequency to trigger try_retire
+        let collector = Collector::<2>::with_config(None, 2);
+
+        // Allocate values and get headers
+        let box1 = CrystallineBox::new(111u64, 0);
+        let data1 = box1.into_raw();
+        let header1 = unsafe { Header::from_data_ptr(data1) };
+
+        let box2 = CrystallineBox::new(222u64, 0);
+        let data2 = box2.into_raw();
+        let header2 = unsafe { Header::from_data_ptr(data2) };
+
+        // Simple reclaim function
+        unsafe fn reclaim(data: *mut u8) {
+            let ptr = data as *mut u64;
+            // Safety: ptr is valid and points to u64 data
+            unsafe {
+                ptr::drop_in_place(ptr);
+                crate::crystalline_box::dealloc_raw(ptr);
+            }
+        }
+
+        // Retire first node (becomes REFS)
+        unsafe { collector.retire(header1, reclaim) };
+
+        // Retire second node (becomes SLOT, triggers try_retire)
+        unsafe { collector.retire(header2, reclaim) };
+
+        // Flush to ensure all pending retirements are processed
+        collector.flush();
+
+        // If we get here without panic/UB, the flow works
+    }
+
+    /// Test that exactly mirrors what retire() does but without using retire()
+    #[test]
+    fn test_manual_retire_mirror() {
+        use crate::crystalline_box::CrystallineBox;
+        use crate::tls::ThreadLocal;
+        use std::cell::UnsafeCell;
+
+        // Create batch storage
+        let batches: ThreadLocal<UnsafeCell<Batch>> = ThreadLocal::with_capacity(4);
+
+        // Allocate values and get headers (exactly like test_actual_retire_flow)
+        let box1 = CrystallineBox::new(111u64, 0);
+        let data1 = box1.into_raw();
+        let header1 = unsafe { Header::from_data_ptr(data1) };
+
+        let box2 = CrystallineBox::new(222u64, 0);
+        let data2 = box2.into_raw();
+        let header2 = unsafe { Header::from_data_ptr(data2) };
+
+        // Define reclaim function (exactly like test_actual_retire_flow)
+        unsafe fn reclaim(data: *mut u8) {
+            let ptr = data as *mut u64;
+            unsafe {
+                ptr::drop_in_place(ptr);
+                crate::crystalline_box::dealloc_raw(ptr);
+            }
+        }
+
+        // === Simulate retire(header1) ===
+        unsafe {
+            let batch = &mut *batches.load().get();
+
+            // Store reclaim function (like line 234)
+            (*header1).set_reclaim(reclaim);
+
+            // First node becomes REFS (like lines 239-242)
+            batch.refs.store(header1, Ordering::Relaxed);
+            (*header1).set_refc(REFC_PROTECT);
+
+            // Store in first (like line 263)
+            batch.first.store(header1, Ordering::Relaxed);
+        }
+
+        // === Simulate retire(header2) ===
+        unsafe {
+            let batch = &mut *batches.load().get();
+
+            // Store reclaim function (like line 234)
+            (*header2).set_reclaim(reclaim);
+
+            let first = batch.first.load(Ordering::Relaxed);
+            let refs = batch.refs.load(Ordering::Relaxed);
+
+            // SLOT node setup (like lines 248-260)
+            let refs_birth = (*refs).birth();
+            let node_birth = (*header2).birth();
+            if refs_birth > node_birth {
+                (*refs).set_birth(node_birth);
+            }
+            (*header2).set_blink(refs);
+            (*header2).set_bnext(first);
+
+            // Store in first (like line 263)
+            batch.first.store(header2, Ordering::Relaxed);
+        }
+
+        // === Simulate try_retire setup (lines 268-272) ===
+        unsafe {
+            let batch = &mut *batches.load().get();
+            let refs = batch.refs.load(Ordering::Relaxed);
+            let first = batch.first.load(Ordering::Relaxed);
+            (*refs).set_blink(first);
+            // Simulate the refc reduction that happens before free_batch is called
+            // In real code, this happens via fetch_add with negative active_count
+            (*refs).set_refc(0);
+        }
+
+        // === Simulate free_batch ===
+        unsafe {
+            let batch = &*batches.load().get();
+            let refs = batch.refs.load(Ordering::Relaxed);
+            let mut node = (*refs).blink();
+
+            loop {
+                let curr = node;
+                node = (*curr).bnext();
+
+                // Use u64 directly instead of going through reclaim_fn
+                let data_ptr = Header::data_ptr_from_header::<u64>(curr);
+                ptr::drop_in_place(data_ptr);
+                crate::crystalline_box::dealloc_raw(data_ptr);
+
+                if node.is_null() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Test with <u8> type parameter to see if that's the issue
+    #[test]
+    fn test_manual_retire_u8() {
+        use crate::crystalline_box::CrystallineBox;
+        use crate::tls::ThreadLocal;
+        use std::cell::UnsafeCell;
+
+        let batches: ThreadLocal<UnsafeCell<Batch>> = ThreadLocal::with_capacity(4);
+
+        let box1 = CrystallineBox::new(111u64, 0);
+        let data1 = box1.into_raw();
+        let header1 = unsafe { Header::from_data_ptr(data1) };
+
+        let box2 = CrystallineBox::new(222u64, 0);
+        let data2 = box2.into_raw();
+        let header2 = unsafe { Header::from_data_ptr(data2) };
+
+        unsafe {
+            let batch = &mut *batches.load().get();
+            (*header1).set_reclaim(|_| {});
+            batch.refs.store(header1, Ordering::Relaxed);
+            (*header1).set_refc(REFC_PROTECT);
+            batch.first.store(header1, Ordering::Relaxed);
+        }
+
+        unsafe {
+            let batch = &mut *batches.load().get();
+            (*header2).set_reclaim(|_| {});
+            let first = batch.first.load(Ordering::Relaxed);
+            let refs = batch.refs.load(Ordering::Relaxed);
+            (*header2).set_blink(refs);
+            (*header2).set_bnext(first);
+            batch.first.store(header2, Ordering::Relaxed);
+        }
+
+        unsafe {
+            let batch = &mut *batches.load().get();
+            let refs = batch.refs.load(Ordering::Relaxed);
+            let first = batch.first.load(Ordering::Relaxed);
+            (*refs).set_blink(first);
+            (*refs).set_refc(0); // Reduce refc to 0 like real code does
+        }
+
+        // Free using <u8> type parameter
+        unsafe {
+            let batch = &*batches.load().get();
+            let refs = batch.refs.load(Ordering::Relaxed);
+            let mut node = (*refs).blink();
+
+            loop {
+                let curr = node;
+                node = (*curr).bnext();
+
+                // Use u8 (like real code) but call dealloc directly
+                let data_ptr = Header::data_ptr_from_header::<u8>(curr) as *mut u64;
+                ptr::drop_in_place(data_ptr);
+                crate::crystalline_box::dealloc_raw(data_ptr);
+
+                if node.is_null() {
+                    break;
+                }
+            }
+        }
+    }
+}

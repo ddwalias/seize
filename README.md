@@ -2,7 +2,7 @@
 
 [![Crate](https://img.shields.io/crates/v/seize?style=for-the-badge)](https://crates.io/crates/seize)
 [![Github](https://img.shields.io/badge/github-seize-success?style=for-the-badge)](https://github.com/ibraheemdev/seize)
-[![Docs](https://img.shields.io/badge/docs.rs-0.3.0-4d76ae?style=for-the-badge)](https://docs.rs/seize)
+[![Docs](https://img.shields.io/badge/docs.rs-0.4.0-4d76ae?style=for-the-badge)](https://docs.rs/seize)
 
 Fast, efficient, and robust memory reclamation for concurrent data structures.
 
@@ -28,15 +28,17 @@ asynchronous runtimes like [Tokio].
 
 # Details
 
-Seize is based on the [hyaline reclamation scheme], which uses reference counting
+Seize is based on the [Crystalline-L reclamation scheme], which uses reference counting
 to determine when it is safe to free memory. However, reference counters are only
-used for objects that have been retired, allowing it to avoid the high overhead
-incurred by traditional reference counting schemes where every memory access requires
-modifying shared memory. Performance is competitive with that of epoch based schemes, 
-while memory efficiency is similar to hazard pointers. Reclamation is naturally
-balanced as the thread with the last reference to an object is the one that frees it.
-Epochs can also be optionally tracked to protect against stalled threads, making reclamation
-truly lock-free.
+used for objects that have been retired, avoiding the high overhead incurred by
+traditional reference counting schemes where every memory access requires modifying
+shared memory. Performance is competitive with that of epoch based schemes, while
+memory efficiency is similar to hazard pointers. Reclamation is naturally balanced
+as the thread with the last reference to an object is the one that frees it.
+Era tracking protects against stalled threads, making reclamation truly lock-free.
+
+Seize uses hidden headers placed before user data, eliminating the need for wrapper
+types and enabling support for dynamically sized types.
 
 Seize is compatible with all modern hardware that supports single-word atomic
 operations such as FAA and CAS.
@@ -73,36 +75,32 @@ impl<T> Stack<T> {
 
 ### Allocating Objects
 
-Seize requires storing some metadata about the global epoch for each object that
-is allocated. It also needs to reserve a couple words for retirement lists.
-Because of this, objects in a concurrent data structure that may be reclaimed must
-embed the `Link` type or use the `Linked<T>` wrapper provided for convenience. See
-[DST Support](#dst-support) for more details.
+Objects in a concurrent data structure that may be reclaimed are allocated through
+the collector's handle. Seize uses hidden headers placed before user data, so your
+types don't need any special wrapper:
 
-You can create a `Link` with the `link` method, or allocate and link a value with
-the `link_boxed` helper:
-
-```rust
-use seize::{reclaim, Collector, Linked};
+```rust,ignore
+use seize::Collector;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::AtomicPtr;
 
 pub struct Stack<T> {
-    head: AtomicPtr<Linked<Node<T>>>, // <===
+    head: AtomicPtr<Node<T>>,
     collector: Collector,
 }
 
 struct Node<T> {
-    next: *mut Linked<Node<T>>, // <===
+    next: *mut Node<T>,
     value: ManuallyDrop<T>,
 }
 
 impl<T> Stack<T> {
     pub fn push(&self, value: T) {
-        let node = self.collector.link_boxed(Node { // <===
+        let handle = self.collector.handle();
+        let node = handle.allocate(Node {
             next: std::ptr::null_mut(),
             value: ManuallyDrop::new(value),
-        });
+        }).into_raw();
 
         // ...
     }
@@ -111,15 +109,17 @@ impl<T> Stack<T> {
 
 ### Starting Operations
 
-Before starting an operation that involves loading atomic pointers, you must
-mark the thread as _active_ by calling the `enter` method.
+Before loading atomic pointers, you must _pin_ a guard to mark the thread as active.
+Each thread has multiple reservation slots (configurable via `MAX_IDX`), allowing
+multiple concurrent guards:
 
 ```rust,ignore
-impl Stack {
+impl<T> Stack<T> {
     pub fn push(&self, value: T) {
         // ...
 
-        let guard = self.collector.enter(); // <===
+        let handle = self.collector.handle();
+        let guard = handle.pin(0); // Pin reservation slot 0
 
         // ...
     }
@@ -128,21 +128,21 @@ impl Stack {
 
 ### Protecting Pointers
 
-`enter` returns a guard that allows you to safely load atomic pointers. Any
-valid pointer loaded through a guard is guaranteed to stay valid until the
-guard is dropped, or is retired by the current thread. Importantly, if another
-thread retires an object that you protected, the collector knows not to reclaim
-the object until your guard is dropped.
+Guards allow you to safely load atomic pointers. Any valid pointer loaded through
+a guard is guaranteed to stay valid until the guard is dropped, or is retired by
+the current thread. Importantly, if another thread retires an object that you
+protected, the collector knows not to reclaim the object until your guard is dropped.
 
 ```rust,ignore
-impl Stack {
+impl<T> Stack<T> {
     pub fn push(&self, value: T) {
         // ...
 
-        let guard = self.collector.enter();
+        let handle = self.collector.handle();
+        let guard = handle.pin(0);
 
         loop {
-            let head = guard.protect(&self.head, Ordering::Acquire); // <===
+            let head = guard.protect(&self.head);
             unsafe { (*node).next = head; }
 
             if self
@@ -168,16 +168,17 @@ of a guard.
 ### Retiring Objects
 
 Objects that have been removed from a data structure can be safely _retired_
-through the collector. It will be _reclaimed_ when no threads holds a reference
-to it:
+through the handle. They will be _reclaimed_ when no threads hold a reference
+to them:
 
 ```rust,ignore
 impl<T> Stack<T> {
     pub fn pop(&self) -> Option<T> {
-        let guard = self.collector.enter(); // <=== mark the thread as active
+        let handle = self.collector.handle();
+        let guard = handle.pin(0); // mark the thread as active
 
         loop {
-            let head = guard.protect(&self.head, Ordering::Acquire); // <=== safely load the head
+            let head = guard.protect(&self.head); // safely load the head
 
             if head.is_null() {
                 return None;
@@ -192,7 +193,8 @@ impl<T> Stack<T> {
             {
                 unsafe {
                     let data = ptr::read(&(*head).value);
-                    self.collector.retire(head, reclaim::boxed::<Linked<Node<T>>>); // <===
+                    drop(guard);
+                    handle.retire(head); // retire the removed node
                     return Some(ManuallyDrop::into_inner(data));
                 }
             }
@@ -217,73 +219,66 @@ current thread. If no other thread holds a reference to an object it may be
 reclaimed _immediately_. This makes the following code unsound:
 
 ```rust,ignore
-let ptr = guard.protect(&node, Ordering::Acquire);
-collector.retire(ptr, |_| {});
+let ptr = guard.protect(&node);
+handle.retire(ptr);
 println!("{}", (*ptr).value); // <===== unsound!
 ```
 
-Retirement can be delayed until the guard is dropped by calling `defer_retire` on
-the guard, instead of on the collector directly:
+Drop the guard before retiring to avoid this issue:
 
 ```rust,ignore
-let ptr = guard.protect(&node, Ordering::Acquire);
-guard.defer_retire(ptr, |_| {});
-println!("{}", (*ptr).value); // <===== ok!
-drop(guard); // <===== ptr is invalidated
+let ptr = guard.protect(&node);
+drop(guard);
+handle.retire(ptr);
+// ptr is no longer protected, but you've safely transferred ownership
 ```
 
-#### Custom Reclaimers
+### Indexed Guards
 
-You probably noticed that `retire` takes a function as a second parameter. This
-function is known as a _reclaimer_, and is run when the collector decides it is
-safe to free the retired object. Typically you will pass in a function from the
-[`seize::reclaim`](https://docs.rs/seize/latest/seize/reclaim/index.html) module.
-For example, values allocated with `Box` can use `reclaim::boxed`:
+One of the key features of the Crystalline-L algorithm is support for multiple
+reservation slots per thread. This allows holding multiple guards simultaneously
+with different indices:
 
 ```rust,ignore
-use seize::reclaim;
+let handle = collector.handle();
 
-impl<T> Stack<T> {
-    pub fn pop(&self) -> Option<T> {
-        // ...
-        self.collector.retire(head, reclaim::boxed::<Linked<Node<T>>); // <===
-        // ...
-    }
-}
+let guard0 = handle.pin(0);
+let guard1 = handle.pin(1);
+
+let ptr0 = guard0.protect(&atomic0);
+let ptr1 = guard1.protect(&atomic1);
+
+// Both pointers are protected simultaneously
 ```
 
-The type annotation there is important. It is **unsound** to pass a reclaimer of
-a different type than the object being retired.
-
-If you need to run custom reclamation code, you can write a custom reclaimer.
-Functions passed to `retire` are called with a type-erased `Link` pointer. This is
-because retired values are connected to thread-local batches via linked lists,
-losing any type information. To extract the underlying value from a link, you can
-call the `cast` method:
+The number of slots is configurable via const generics:
 
 ```rust,ignore
-collector.retire(value, |link: *mut Link| unsafe {
-    // SAFETY: the value retired was of type *mut Linked<T>
-    let ptr: *mut Linked<T> = Link::cast(link);
-
-    // SAFETY: the value was allocated with `link_boxed`
-    let value = Box::from_raw(ptr);
-    println!("dropping {}", value);
-    drop(value);
-});
+// Collector with 4 reservation slots per thread
+let collector = Collector::<4>::new();
 ```
 
-### DST Support
+### CrystallineBox
 
-Most reclamation use cases can work with `Linked<T>` and avoid working with
-links directly. However, advanced use cases such as dynamically sized types
-may requie more control over type layout. To support this, seize allows embedding
-a `Link` directly in your type. See the [`AsLink`](https://docs.rs/seize/latest/seize/trait.AsLink.html)
-trait for more details.
+For simple use cases, you can also use `CrystallineBox<T>` directly without a
+collector for one-off allocations with hidden headers:
+
+```rust,ignore
+use seize::CrystallineBox;
+
+let boxed = CrystallineBox::new(42u64, 0);
+assert_eq!(*boxed, 42);
+
+// Convert to raw pointer
+let ptr = boxed.into_raw();
+
+// Later, reconstruct and drop
+unsafe { drop(CrystallineBox::from_raw(ptr)); }
+```
 
 [hazard pointers]:
   https://www.cs.otago.ac.nz/cosc440/readings/hazard-pointers.pdf
-[hyaline reclamation scheme]: https://arxiv.org/pdf/1905.07903.pdf
+[Crystalline-L reclamation scheme]: https://arxiv.org/abs/2108.02763
 [epoch based reclamation]:
   https://www.cl.cam.ac.uk/techreports/UCAM-CL-TR-579.pdf
 [tokio]: https://github.com/tokio-rs/tokio

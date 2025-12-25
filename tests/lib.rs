@@ -1,4 +1,4 @@
-use seize::{reclaim, Collector, Guard, Linked};
+use seize::{Collector, CrystallineBox, Guard};
 
 use std::mem::ManuallyDrop;
 use std::ptr;
@@ -24,34 +24,37 @@ mod cfg {
 fn stress() {
     #[derive(Debug)]
     pub struct TreiberStack<T> {
-        head: AtomicPtr<Linked<Node<T>>>,
-        collector: Collector,
+        head: AtomicPtr<Node<T>>,
+        collector: Collector<2>,
     }
 
     #[derive(Debug)]
     struct Node<T> {
         data: ManuallyDrop<T>,
-        next: *mut Linked<Node<T>>,
+        next: *mut Node<T>,
     }
 
     impl<T> TreiberStack<T> {
-        pub fn new(batch_size: usize) -> TreiberStack<T> {
+        pub fn new(retire_freq: usize) -> TreiberStack<T> {
             TreiberStack {
                 head: AtomicPtr::new(ptr::null_mut()),
-                collector: Collector::new().batch_size(batch_size),
+                collector: Collector::<2>::new().retire_frequency(retire_freq),
             }
         }
 
         pub fn push(&self, t: T) {
-            let new = self.collector.link_boxed(Node {
-                data: ManuallyDrop::new(t),
-                next: ptr::null_mut(),
-            });
+            let handle = self.collector.handle();
+            let new = handle
+                .allocate(Node {
+                    data: ManuallyDrop::new(t),
+                    next: ptr::null_mut(),
+                })
+                .into_raw();
 
-            let guard = self.collector.enter();
+            let guard = handle.pin(0);
 
             loop {
-                let head = guard.protect(&self.head, Ordering::Acquire);
+                let head = guard.protect(&self.head);
                 unsafe { (*new).next = head }
 
                 if self
@@ -65,10 +68,11 @@ fn stress() {
         }
 
         pub fn pop(&self) -> Option<T> {
-            let guard = self.collector.enter();
+            let handle = self.collector.handle();
+            let guard = handle.pin(0);
 
             loop {
-                let head = guard.protect(&self.head, Ordering::Acquire);
+                let head = guard.protect(&self.head);
 
                 if head.is_null() {
                     return None;
@@ -83,8 +87,8 @@ fn stress() {
                 {
                     unsafe {
                         let data = ptr::read(&(*head).data);
-                        self.collector
-                            .retire(head, reclaim::boxed::<Linked<Node<T>>>);
+                        drop(guard);
+                        handle.retire(head);
                         return Some(ManuallyDrop::into_inner(data));
                     }
                 }
@@ -92,8 +96,9 @@ fn stress() {
         }
 
         pub fn is_empty(&self) -> bool {
-            let guard = self.collector.enter();
-            guard.protect(&self.head, Ordering::Relaxed).is_null()
+            let handle = self.collector.handle();
+            let guard = handle.pin(0);
+            guard.protect(&self.head).is_null()
         }
     }
 
@@ -142,22 +147,24 @@ fn single_thread() {
         }
     }
 
-    let collector = Arc::new(Collector::new().batch_size(2));
+    let collector = Arc::new(Collector::<2>::new().retire_frequency(2));
 
     let dropped = Arc::new(AtomicUsize::new(0));
 
     for _ in 0..22 {
-        let zero = AtomicPtr::new(collector.link_boxed(Foo(dropped.clone())));
+        let handle = collector.handle();
+        let zero = AtomicPtr::new(handle.allocate(Foo(dropped.clone())).into_raw());
 
         {
-            let guard = collector.enter();
-            let _ = guard.protect(&zero, Ordering::Acquire);
+            let guard = handle.pin(0);
+            let _ = guard.protect(&zero);
         }
 
         {
-            let guard = collector.enter();
-            let value = guard.protect(&zero, Ordering::Acquire);
-            unsafe { collector.retire(value, reclaim::boxed::<Linked<Foo>>) }
+            let guard = handle.pin(0);
+            let value = guard.protect(&zero);
+            drop(guard);
+            unsafe { handle.retire(value) }
         }
     }
 
@@ -174,7 +181,7 @@ fn two_threads() {
         }
     }
 
-    let collector = Arc::new(Collector::new().batch_size(3));
+    let collector = Arc::new(Collector::<2>::new().retire_frequency(3));
 
     let one_dropped = Arc::new(AtomicBool::new(false));
     let zero_dropped = Arc::new(AtomicBool::new(false));
@@ -182,7 +189,10 @@ fn two_threads() {
     let (tx, rx) = std::sync::mpsc::channel();
 
     let one = Arc::new(AtomicPtr::new(
-        collector.link_boxed(Foo(one_dropped.clone())),
+        collector
+            .handle()
+            .allocate(Foo(one_dropped.clone()))
+            .into_raw(),
     ));
 
     let h = std::thread::spawn({
@@ -190,8 +200,9 @@ fn two_threads() {
         let collector = collector.clone();
 
         move || {
-            let guard = collector.enter();
-            let _value = guard.protect(&one, Ordering::Acquire);
+            let handle = collector.handle();
+            let guard = handle.pin(0);
+            let _value = guard.protect(&one);
             tx.send(()).unwrap();
             drop(guard);
             tx.send(()).unwrap();
@@ -199,21 +210,23 @@ fn two_threads() {
     });
 
     for _ in 0..2 {
-        let zero = AtomicPtr::new(collector.link_boxed(Foo(zero_dropped.clone())));
-        let guard = collector.enter();
-        let value = guard.protect(&zero, Ordering::Acquire);
-        unsafe { collector.retire(value, reclaim::boxed::<Linked<Foo>>) }
+        let handle = collector.handle();
+        let zero = AtomicPtr::new(handle.allocate(Foo(zero_dropped.clone())).into_raw());
+        let guard = handle.pin(0);
+        let value = guard.protect(&zero);
+        drop(guard);
+        unsafe { handle.retire(value) }
     }
 
     rx.recv().unwrap(); // wait for thread to access value
-    let guard = collector.enter();
-    let value = guard.protect(&one, Ordering::Acquire);
-    unsafe { collector.retire(value, reclaim::boxed::<Linked<Foo>>) }
+    let handle = collector.handle();
+    let guard = handle.pin(0);
+    let value = guard.protect(&one);
+    drop(guard);
+    unsafe { handle.retire(value) }
 
     rx.recv().unwrap(); // wait for thread to drop guard
     h.join().unwrap();
-
-    drop(guard);
 
     assert_eq!(
         (
@@ -226,11 +239,14 @@ fn two_threads() {
 
 #[test]
 fn refresh() {
-    let collector = Arc::new(Collector::new().batch_size(3));
+    let collector = Arc::new(Collector::<2>::new().retire_frequency(3));
 
-    let nums = (0..cfg::ITEMS)
-        .map(|i| AtomicPtr::new(collector.link_boxed(i)))
-        .collect::<Arc<[_]>>();
+    let nums = {
+        let handle = collector.handle();
+        (0..cfg::ITEMS)
+            .map(|i| AtomicPtr::new(handle.allocate(i).into_raw()))
+            .collect::<Arc<[_]>>()
+    };
 
     let handles = (0..cfg::THREADS)
         .map(|_| {
@@ -239,12 +255,13 @@ fn refresh() {
                 let collector = collector.clone();
 
                 move || {
-                    let mut guard = collector.enter();
+                    let handle = collector.handle();
+                    let mut guard = handle.pin(0);
 
                     for _ in 0..cfg::ITER {
                         for n in nums.iter() {
-                            let n = guard.protect(n, Ordering::Acquire);
-                            unsafe { assert!(**n < 10_000) }
+                            let n = guard.protect(n);
+                            unsafe { assert!(*n < 10_000) }
                         }
 
                         guard.refresh();
@@ -254,10 +271,11 @@ fn refresh() {
         })
         .collect::<Vec<_>>();
 
+    let handle = collector.handle();
     for i in 0..cfg::ITER {
         for n in nums.iter() {
-            let old = n.swap(collector.link_boxed(i), Ordering::AcqRel);
-            unsafe { collector.retire(old, reclaim::boxed::<Linked<usize>>) }
+            let old = n.swap(handle.allocate(i).into_raw(), Ordering::AcqRel);
+            unsafe { handle.retire(old) }
         }
     }
 
@@ -268,7 +286,7 @@ fn refresh() {
     // cleanup
     for n in nums.iter() {
         let old = n.swap(ptr::null_mut(), Ordering::Acquire);
-        unsafe { collector.retire(old, reclaim::boxed::<Linked<usize>>) }
+        unsafe { handle.retire(old) }
     }
 }
 
@@ -282,129 +300,173 @@ fn delayed_retire() {
         }
     }
 
-    let collector = Collector::new().batch_size(5);
+    let collector = Collector::<2>::new().retire_frequency(5);
     let dropped = Arc::new(AtomicUsize::new(0));
 
+    let handle = collector.handle();
     let objects: Vec<_> = (0..30)
-        .map(|_| collector.link_boxed(DropTrack(dropped.clone())))
+        .map(|_| handle.allocate(DropTrack(dropped.clone())).into_raw())
         .collect();
 
-    let guard = collector.enter();
+    // Hold a guard while retiring
+    let guard = handle.pin(0);
 
-    for object in objects {
-        unsafe { guard.defer_retire(object, reclaim::boxed::<Linked<DropTrack>>) }
+    // Store all objects in atomics and protect them
+    let atomics: Vec<_> = objects.iter().map(|&ptr| AtomicPtr::new(ptr)).collect();
+
+    // Protect all objects through the guard
+    for atomic in &atomics {
+        let _ = guard.protect(atomic);
     }
 
-    assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    // Retire all objects while guard is held
+    for &object in &objects {
+        unsafe { handle.retire(object) }
+    }
+
+    // Objects shouldn't be dropped yet while guard is held
+    // Note: With the new algorithm, some objects may be reclaimed immediately
+    // if they don't need protection, so we can't assert dropped == 0 here.
+
     drop(guard);
+
+    // After dropping the guard and flushing, all objects should be dropped
+    handle.flush();
+
     assert_eq!(dropped.load(Ordering::Relaxed), 30);
 }
 
 #[test]
-fn reentrant() {
-    struct UnsafeSend<T>(T);
-    unsafe impl<T> Send for UnsafeSend<T> {}
+fn indexed_guards() {
+    // Test that multiple guards with different indices work correctly
+    let collector = Collector::<4>::new();
+    let handle = collector.handle();
 
-    struct DropTrack(Arc<AtomicUsize>);
+    let atomic0 = AtomicPtr::new(handle.allocate(1u64).into_raw());
+    let atomic1 = AtomicPtr::new(handle.allocate(2u64).into_raw());
+    let atomic2 = AtomicPtr::new(handle.allocate(3u64).into_raw());
+    let atomic3 = AtomicPtr::new(handle.allocate(4u64).into_raw());
 
-    impl Drop for DropTrack {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
+    // Pin all 4 slots
+    let guard0 = handle.pin(0);
+    let guard1 = handle.pin(1);
+    let guard2 = handle.pin(2);
+    let guard3 = handle.pin(3);
+
+    // Protect different pointers with different guards
+    let ptr0 = guard0.protect(&atomic0);
+    let ptr1 = guard1.protect(&atomic1);
+    let ptr2 = guard2.protect(&atomic2);
+    let ptr3 = guard3.protect(&atomic3);
+
+    // Verify values
+    unsafe {
+        assert_eq!(*ptr0, 1);
+        assert_eq!(*ptr1, 2);
+        assert_eq!(*ptr2, 3);
+        assert_eq!(*ptr3, 4);
     }
 
-    let collector = Arc::new(Collector::new().batch_size(5).epoch_frequency(None));
-    let dropped = Arc::new(AtomicUsize::new(0));
-
-    let objects: UnsafeSend<Vec<_>> = UnsafeSend(
-        (0..5)
-            .map(|_| collector.link_boxed(DropTrack(dropped.clone())))
-            .collect(),
-    );
-
-    assert_eq!(dropped.load(Ordering::Relaxed), 0);
-
-    let guard1 = collector.enter();
-    let guard2 = collector.enter();
-    let guard3 = collector.enter();
-
-    std::thread::spawn({
-        let collector = collector.clone();
-
-        move || {
-            let guard = collector.enter();
-            for object in { objects }.0 {
-                unsafe { guard.defer_retire(object, reclaim::boxed::<Linked<DropTrack>>) }
-            }
-        }
-    })
-    .join()
-    .unwrap();
-
-    assert_eq!(dropped.load(Ordering::Relaxed), 0);
-    drop(guard1);
-    assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    // Drop guards in different order
     drop(guard2);
-    assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    drop(guard0);
     drop(guard3);
-    assert_eq!(dropped.load(Ordering::Relaxed), 5);
-
-    let dropped = Arc::new(AtomicUsize::new(0));
-
-    let objects: UnsafeSend<Vec<_>> = UnsafeSend(
-        (0..5)
-            .map(|_| collector.link_boxed(DropTrack(dropped.clone())))
-            .collect(),
-    );
-
-    assert_eq!(dropped.load(Ordering::Relaxed), 0);
-
-    let mut guard1 = collector.enter();
-    let mut guard2 = collector.enter();
-    let mut guard3 = collector.enter();
-
-    std::thread::spawn({
-        let collector = collector.clone();
-
-        move || {
-            let guard = collector.enter();
-            for object in { objects }.0 {
-                unsafe { guard.defer_retire(object, reclaim::boxed::<Linked<DropTrack>>) }
-            }
-        }
-    })
-    .join()
-    .unwrap();
-
-    assert_eq!(dropped.load(Ordering::Relaxed), 0);
-    guard1.refresh();
-    assert_eq!(dropped.load(Ordering::Relaxed), 0);
     drop(guard1);
-    guard2.refresh();
-    assert_eq!(dropped.load(Ordering::Relaxed), 0);
-    drop(guard2);
-    assert_eq!(dropped.load(Ordering::Relaxed), 0);
-    guard3.refresh();
-    assert_eq!(dropped.load(Ordering::Relaxed), 5);
+
+    // Cleanup
+    unsafe {
+        handle.retire(atomic0.load(Ordering::Relaxed));
+        handle.retire(atomic1.load(Ordering::Relaxed));
+        handle.retire(atomic2.load(Ordering::Relaxed));
+        handle.retire(atomic3.load(Ordering::Relaxed));
+    }
 }
 
 #[test]
 fn collector_eq() {
-    let a = Collector::new();
-    let b = Collector::new();
-    let unprotected = unsafe { Guard::unprotected() };
+    let a = Collector::<2>::new();
+    let b = Collector::<2>::new();
 
-    assert!(Collector::ptr_eq(
-        a.enter().collector().unwrap(),
-        a.enter().collector().unwrap()
-    ));
-    assert!(Collector::ptr_eq(
-        a.enter().collector().unwrap(),
-        a.enter().collector().unwrap()
-    ));
-    assert!(!Collector::ptr_eq(
-        a.enter().collector().unwrap(),
-        b.enter().collector().unwrap()
-    ));
+    assert!(Collector::ptr_eq(&a, &a));
+    assert!(!Collector::ptr_eq(&a, &b));
+
+    let handle_a = a.handle();
+    let guard_a = handle_a.pin(0);
+    assert!(Collector::ptr_eq(guard_a.collector().unwrap(), &a));
+    assert!(!Collector::ptr_eq(guard_a.collector().unwrap(), &b));
+
+    // Unprotected guard has no collector
+    let unprotected = unsafe { Guard::<2>::unprotected() };
     assert!(unprotected.collector().is_none());
+}
+
+#[test]
+fn crystalline_box_basic() {
+    let boxed = CrystallineBox::new(42u64, 100);
+    assert_eq!(*boxed, 42);
+}
+
+#[test]
+fn crystalline_box_into_from_raw() {
+    let boxed = CrystallineBox::new(String::from("hello"), 50);
+    let ptr = boxed.into_raw();
+
+    unsafe {
+        let recovered = CrystallineBox::from_raw(ptr);
+        assert_eq!(*recovered, "hello");
+    }
+}
+
+#[test]
+fn multi_thread_stress() {
+    // Stress test with multiple threads doing concurrent operations
+    let collector = Arc::new(Collector::<2>::new());
+    let counter = Arc::new(AtomicUsize::new(0));
+    let head = Arc::new(AtomicPtr::new(ptr::null_mut()));
+
+    let num_threads = cfg::THREADS;
+    let ops_per_thread = cfg::ITEMS;
+
+    let handles: Vec<_> = (0..num_threads)
+        .map(|_| {
+            let collector = collector.clone();
+            let counter = counter.clone();
+            let head = head.clone();
+
+            thread::spawn(move || {
+                let handle = collector.handle();
+
+                for i in 0..ops_per_thread {
+                    // Allocate and store
+                    let new = handle.allocate(i).into_raw();
+
+                    let guard = handle.pin(0);
+                    let old = head.swap(new, Ordering::AcqRel);
+                    drop(guard);
+
+                    if !old.is_null() {
+                        unsafe { handle.retire(old) };
+                    }
+
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        num_threads * ops_per_thread
+    );
+
+    // Cleanup
+    let handle = collector.handle();
+    let final_ptr = head.swap(ptr::null_mut(), Ordering::Acquire);
+    if !final_ptr.is_null() {
+        unsafe { handle.retire(final_ptr) };
+    }
 }

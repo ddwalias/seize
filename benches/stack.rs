@@ -1,109 +1,111 @@
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 
 use criterion::{criterion_group, criterion_main, Criterion};
 
+const THREADS: usize = 16;
+const ITEMS: usize = 1000;
+
 fn treiber_stack(c: &mut Criterion) {
     c.bench_function("trieber_stack-haphazard", |b| {
-        b.iter(|| {
-            let stack = Arc::new(haphazard_stack::TreiberStack::new());
+        b.iter(run::<haphazard_stack::TreiberStack<usize>>)
+    });
 
-            let handles = (0..66)
-                .map(|_| {
-                    let stack = stack.clone();
-                    thread::spawn(move || {
-                        for i in 0..1000 {
-                            stack.push(i);
-                            assert!(stack.pop().is_some());
-                        }
-                    })
-                })
-                .collect::<Vec<_>>();
-
-            for i in 0..1000 {
-                stack.push(i);
-                assert!(stack.pop().is_some());
-            }
-
-            for handle in handles {
-                handle.join().unwrap();
-            }
-
-            assert!(stack.pop().is_none());
-            assert!(stack.is_empty());
-        })
+    c.bench_function("trieber_stack-crossbeam", |b| {
+        b.iter(run::<crossbeam_stack::TreiberStack<usize>>)
     });
 
     c.bench_function("trieber_stack-seize", |b| {
-        b.iter(|| {
-            let stack = Arc::new(seize_stack::TreiberStack::new());
-
-            let handles = (0..66)
-                .map(|_| {
-                    let stack = stack.clone();
-                    thread::spawn(move || {
-                        for i in 0..1000 {
-                            stack.push(i);
-                            assert!(stack.pop().is_some());
-                        }
-                    })
-                })
-                .collect::<Vec<_>>();
-
-            for i in 0..1000 {
-                stack.push(i);
-                assert!(stack.pop().is_some());
-            }
-
-            for handle in handles {
-                handle.join().unwrap();
-            }
-
-            assert!(stack.pop().is_none());
-            assert!(stack.is_empty());
-        })
+        b.iter(run::<seize_stack::TreiberStack<usize>>)
     });
+}
+
+trait Stack<T> {
+    fn new() -> Self;
+    fn push(&self, value: T);
+    fn pop(&self) -> Option<T>;
+    fn is_empty(&self) -> bool;
+}
+
+fn run<T>()
+where
+    T: Stack<usize> + Send + Sync + 'static,
+{
+    let stack = Arc::new(T::new());
+    let barrier = Arc::new(Barrier::new(THREADS));
+
+    let handles = (0..THREADS - 1)
+        .map(|_| {
+            let stack = stack.clone();
+            let barrier = barrier.clone();
+
+            thread::spawn(move || {
+                barrier.wait();
+                for i in 0..ITEMS {
+                    stack.push(i);
+                    assert!(stack.pop().is_some());
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+
+    barrier.wait();
+    for i in 0..ITEMS {
+        stack.push(i);
+        assert!(stack.pop().is_some());
+    }
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    assert!(stack.pop().is_none());
+    assert!(stack.is_empty());
 }
 
 criterion_group!(benches, treiber_stack);
 criterion_main!(benches);
 
 mod seize_stack {
-    use seize::{reclaim, Collector, Linked};
+    use super::Stack;
+    use seize::Collector;
     use std::mem::ManuallyDrop;
     use std::ptr;
     use std::sync::atomic::{AtomicPtr, Ordering};
 
     #[derive(Debug)]
     pub struct TreiberStack<T> {
-        head: AtomicPtr<Linked<Node<T>>>,
+        head: AtomicPtr<Node<T>>,
         collector: Collector,
     }
 
     #[derive(Debug)]
     struct Node<T> {
         data: ManuallyDrop<T>,
-        next: *mut Linked<Node<T>>,
+        next: *mut Node<T>,
     }
 
-    impl<T> TreiberStack<T> {
-        pub fn new() -> TreiberStack<T> {
+    impl<T> Stack<T> for TreiberStack<T> {
+        fn new() -> TreiberStack<T> {
             TreiberStack {
                 head: AtomicPtr::new(ptr::null_mut()),
-                collector: Collector::new().epoch_frequency(None),
+                collector: Collector::new(),
             }
         }
 
-        pub fn push(&self, value: T) {
-            let node = self.collector.link_boxed(Node {
-                data: ManuallyDrop::new(value),
-                next: ptr::null_mut(),
-            });
+        fn push(&self, value: T) {
+            let handle = self.collector.handle();
+            let node = handle
+                .allocate(Node {
+                    data: ManuallyDrop::new(value),
+                    next: ptr::null_mut(),
+                })
+                .into_raw();
 
-            let guard = self.collector.enter();
+            let guard = handle.pin(0);
 
             loop {
-                let head = guard.protect(&self.head, Ordering::Acquire);
+                let head = guard.protect(&self.head);
                 unsafe { (*node).next = head }
 
                 if self
@@ -116,11 +118,12 @@ mod seize_stack {
             }
         }
 
-        pub fn pop(&self) -> Option<T> {
-            let guard = self.collector.enter();
+        fn pop(&self) -> Option<T> {
+            let handle = self.collector.handle();
+            let guard = handle.pin(0);
 
             loop {
-                let head = guard.protect(&self.head, Ordering::Acquire);
+                let head = guard.protect(&self.head);
 
                 if head.is_null() {
                     return None;
@@ -135,17 +138,18 @@ mod seize_stack {
                 {
                     unsafe {
                         let data = ptr::read(&(*head).data);
-                        self.collector
-                            .retire(head, reclaim::boxed::<Linked<Node<T>>>);
+                        drop(guard);
+                        handle.retire(head);
                         return Some(ManuallyDrop::into_inner(data));
                     }
                 }
             }
         }
 
-        pub fn is_empty(&self) -> bool {
-            let guard = self.collector.enter();
-            guard.protect(&self.head, Ordering::Relaxed).is_null()
+        fn is_empty(&self) -> bool {
+            let handle = self.collector.handle();
+            let guard = handle.pin(0);
+            guard.protect(&self.head).is_null()
         }
     }
 
@@ -157,6 +161,7 @@ mod seize_stack {
 }
 
 mod haphazard_stack {
+    use super::Stack;
     use haphazard::{Domain, HazardPointer};
     use std::mem::ManuallyDrop;
     use std::ptr;
@@ -176,14 +181,14 @@ mod haphazard_stack {
     unsafe impl<T> Send for Node<T> {}
     unsafe impl<T> Sync for Node<T> {}
 
-    impl<T> TreiberStack<T> {
-        pub fn new() -> TreiberStack<T> {
+    impl<T> Stack<T> for TreiberStack<T> {
+        fn new() -> TreiberStack<T> {
             TreiberStack {
                 head: AtomicPtr::default(),
             }
         }
 
-        pub fn push(&self, value: T) {
+        fn push(&self, value: T) {
             let node = Box::into_raw(Box::new(Node {
                 data: ManuallyDrop::new(value),
                 next: ptr::null_mut(),
@@ -209,7 +214,7 @@ mod haphazard_stack {
             }
         }
 
-        pub fn pop(&self) -> Option<T> {
+        fn pop(&self) -> Option<T> {
             let mut h = HazardPointer::new();
 
             loop {
@@ -218,7 +223,7 @@ mod haphazard_stack {
 
                 if self
                     .head
-                    .compare_exchange(head.as_ptr(), next, Ordering::Release, Ordering::Relaxed)
+                    .compare_exchange(head.as_ptr(), next, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
                 {
                     unsafe {
@@ -230,9 +235,107 @@ mod haphazard_stack {
             }
         }
 
-        pub fn is_empty(&self) -> bool {
+        fn is_empty(&self) -> bool {
             let mut h = HazardPointer::new();
             unsafe { h.protect(&self.head) }.is_none()
+        }
+    }
+
+    impl<T> Drop for TreiberStack<T> {
+        fn drop(&mut self) {
+            while self.pop().is_some() {}
+        }
+    }
+}
+
+mod crossbeam_stack {
+    use super::Stack;
+    use crossbeam_epoch::{Atomic, Owned, Shared};
+    use std::mem::ManuallyDrop;
+    use std::ptr;
+    use std::sync::atomic::Ordering;
+
+    #[derive(Debug)]
+    pub struct TreiberStack<T> {
+        head: Atomic<Node<T>>,
+    }
+
+    unsafe impl<T: Send> Send for TreiberStack<T> {}
+    unsafe impl<T: Sync> Sync for TreiberStack<T> {}
+
+    #[derive(Debug)]
+    struct Node<T> {
+        data: ManuallyDrop<T>,
+        next: *const Node<T>,
+    }
+
+    impl<T> Stack<T> for TreiberStack<T> {
+        fn new() -> TreiberStack<T> {
+            TreiberStack {
+                head: Atomic::null(),
+            }
+        }
+
+        fn push(&self, value: T) {
+            let guard = crossbeam_epoch::pin();
+
+            let mut node = Owned::new(Node {
+                data: ManuallyDrop::new(value),
+                next: ptr::null_mut(),
+            });
+
+            loop {
+                let head = self.head.load(Ordering::Relaxed, &guard);
+                node.next = head.as_raw();
+
+                match self.head.compare_exchange(
+                    head,
+                    node,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                    &guard,
+                ) {
+                    Ok(_) => break,
+                    Err(err) => node = err.new,
+                }
+            }
+        }
+
+        fn pop(&self) -> Option<T> {
+            let guard = crossbeam_epoch::pin();
+
+            loop {
+                let head = self.head.load(Ordering::Acquire, &guard);
+
+                if head.is_null() {
+                    return None;
+                }
+
+                let next = unsafe { head.deref().next };
+
+                if self
+                    .head
+                    .compare_exchange(
+                        head,
+                        Shared::from(next),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        &guard,
+                    )
+                    .is_ok()
+                {
+                    unsafe {
+                        let data = ptr::read(&head.deref().data);
+                        guard.defer_destroy(head);
+                        return Some(ManuallyDrop::into_inner(data));
+                    }
+                }
+            }
+        }
+
+        fn is_empty(&self) -> bool {
+            let guard = crossbeam_epoch::pin();
+            self.head.load(Ordering::Relaxed, &guard).is_null()
         }
     }
 
