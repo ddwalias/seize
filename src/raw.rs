@@ -15,7 +15,7 @@
 //!
 //! This implementation uses batch-level metadata storage instead of per-node headers.
 //! Each node only stores its birth_era (1 word). All other metadata (reference count,
-//! reclaim functions, batch links) is stored in the Batch structure.
+//! reclaim functions, batch links) is stored in pooled SealedBatch structures.
 
 use crate::header::Header;
 use crate::tls::ThreadLocal;
@@ -37,6 +37,17 @@ const INVPTR: usize = usize::MAX;
 /// then subtracted after. This prevents the batch from being freed while
 /// we're still setting up the reference counts.
 const REFC_PROTECT: u64 = 1 << 63;
+
+/// Base size of the first chunk in the slot array.
+const CHUNK_BASE_SIZE: usize = 32;
+
+/// Maximum number of slots (chunks) in the slot array.
+/// Total capacity = BASE_SIZE * (2^MAX_SLOTS - 1)
+/// With BASE=32, MAX_SLOTS=8: capacity = 32 * 255 = 8160 nodes
+const MAX_SLOTS: usize = 8;
+
+/// Threshold for trying to retire (number of nodes).
+const RETIRE_THRESHOLD: usize = 128;
 
 /// Default number of reservation slots per thread.
 pub const DEFAULT_MAX_IDX: usize = 2;
@@ -253,11 +264,12 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
             batch.min_birth_era = birth_era;
         }
 
-        // Add node to the batch
+        // Add node to the batch using SlotArray
         batch.nodes.push(RetiredNode { header, reclaim });
 
-        // Dynamic batching: try to retire periodically
-        if batch.nodes.len() % self.retire_freq == 0 {
+        // Dynamic batching: try to retire at frequency threshold
+        let count = batch.nodes.len;
+        if count >= RETIRE_THRESHOLD || count % self.retire_freq == 0 {
             self.try_retire(batch);
         }
     }
@@ -269,72 +281,58 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
         // SeqCst fence establishes total order with pin operations
         atomic::fence(Ordering::SeqCst);
 
-        if batch.nodes.is_empty() {
+        let node_count = batch.nodes.len;
+        if node_count == 0 {
             return;
         }
 
         // Check if we have enough nodes for active threads
         let thread_count = self.reservations.threads.load(Ordering::Relaxed);
-        if batch.nodes.len() <= thread_count {
+        if node_count <= thread_count {
             return;
         }
 
         let min_birth = batch.min_birth_era;
 
-        // First pass: count active slots that need links
-        let mut slots_needed = 0;
-        for reservation in self.reservations.iter() {
-            for slot in &reservation.slots {
-                // Skip inactive slots
-                if slot.list.load(Ordering::Relaxed) == Reservation::INVPTR {
-                    continue;
-                }
-
-                // Skip slots with era behind batch's minimum birth
-                if slot.era.load(Ordering::Relaxed) < min_birth {
-                    continue;
-                }
-
-                slots_needed += 1;
+        // Get or allocate a SealedBatch from the freelist
+        let sealed = if !batch.freelist.is_null() {
+            // Reuse from freelist
+            let s = batch.freelist;
+            // Safety: freelist is valid
+            unsafe {
+                batch.freelist = (*s).next_free;
+                (*s).reset();
             }
-        }
+            s
+        } else {
+            // Allocate new (this should be rare after warmup)
+            Box::into_raw(Box::new(SealedBatch::new()))
+        };
 
-        // Check if we have enough nodes
-        if batch.nodes.len() <= slots_needed {
-            return; // Not enough nodes, try later
-        }
-
-        // Create a heap-allocated SealedBatch that will survive until ref_count reaches 0
-        // Pre-allocate all links to avoid reallocation while getting pointers
-        let mut links = Vec::with_capacity(slots_needed);
-        let sealed = Box::into_raw(Box::new(SealedBatch {
-            nodes: std::mem::take(&mut batch.nodes),
-            links: Vec::new(), // Will be replaced below
-            ref_count: AtomicU64::new(REFC_PROTECT),
-        }));
-
-        // Pre-create all links with the batch pointer
-        for _ in 0..slots_needed {
-            links.push(BatchLink {
-                batch: sealed,
-                next: AtomicPtr::new(ptr::null_mut()),
-            });
-        }
-
-        // Move links into the sealed batch
+        // Copy nodes to sealed batch and pre-allocate links
         // Safety: sealed is valid
         unsafe {
-            (*sealed).links = links;
+            let sb = &mut *sealed;
+            for i in 0..node_count {
+                let node = batch.nodes.get(i);
+                sb.nodes.push(node);
+                // Pre-allocate a link for each node
+                sb.links.push(BatchLink {
+                    batch: sealed,
+                    next: ptr::null_mut(),
+                });
+            }
+            sb.ref_count.store(REFC_PROTECT, Ordering::Relaxed);
         }
 
         // Acquire fence pairs with release in slot updates
         atomic::fence(Ordering::Acquire);
 
-        // Second pass: attach links to reservation lists
+        // Single pass: attach links to reservation lists
         let mut link_index = 0;
         let mut active_count: i64 = (REFC_PROTECT as i64).wrapping_neg();
 
-        for reservation in self.reservations.iter() {
+        'outer: for reservation in self.reservations.iter() {
             for slot in &reservation.slots {
                 // Skip inactive slots
                 if slot.list.load(Ordering::Relaxed) == Reservation::INVPTR {
@@ -347,12 +345,15 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
                 }
 
                 // Check if we have a link available
-                if link_index >= slots_needed {
-                    break; // No more links
+                if link_index >= node_count {
+                    break 'outer; // No more links
                 }
 
                 // Safety: sealed is valid, link_index is in bounds
-                let link_ptr = unsafe { (*sealed).links.as_mut_ptr().add(link_index) };
+                let link_ptr = unsafe {
+                    let sb = &mut *sealed;
+                    sb.links.get_mut_ptr(link_index)
+                };
                 link_index += 1;
 
                 loop {
@@ -365,9 +366,9 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
                     }
 
                     // Set next pointer for reservation list
-                    // Safety: link_ptr is valid
+                    // Safety: link_ptr is valid, synchronization through CAS below
                     unsafe {
-                        (*link_ptr).next.store(prev, Ordering::Relaxed);
+                        (*link_ptr).next = prev;
                     }
 
                     // Release: publish new head
@@ -393,17 +394,21 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
 
         // Update reference count
         // Safety: sealed is valid
-        let prev = unsafe { (*sealed).ref_count.fetch_add(active_count as u64, Ordering::Release) };
+        let prev = unsafe {
+            let sb = &mut *sealed;
+            sb.ref_count.fetch_add(active_count as u64, Ordering::Release)
+        };
         let new_count = (prev as i64).wrapping_add(active_count);
 
         if new_count == 0 {
             // All threads have traversed (or no active threads), free the batch
             atomic::fence(Ordering::Acquire);
             // Safety: sealed has refcount 0
-            unsafe { self.free_sealed_batch(sealed) };
+            unsafe { self.free_sealed_batch(sealed, batch) };
         }
 
         // Reset batch for reuse
+        batch.nodes.clear();
         batch.min_birth_era = u64::MAX;
     }
 
@@ -412,7 +417,7 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
         // Safety: batches are only accessed by current thread
         let batch = unsafe { &mut *self.batches.load().get() };
 
-        if !batch.nodes.is_empty() {
+        if batch.nodes.len > 0 {
             self.try_retire(batch);
         }
     }
@@ -423,12 +428,15 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
     ///
     /// `list` must be a valid reservation list head of BatchLinks.
     unsafe fn traverse(&self, mut list: *mut BatchLink) {
+        // Get current thread's batch for freelist access
+        let batch = unsafe { &mut *self.batches.load().get() };
+
         while !list.is_null() {
             let curr = list;
 
             // Get next before we potentially free this batch
-            // Safety: curr is valid
-            list = unsafe { (*curr).next.load(Ordering::Relaxed) };
+            // Safety: curr is valid, memory synchronized through slot.list swap
+            list = unsafe { (*curr).next };
 
             // Get the sealed batch for this link
             // Safety: curr is valid
@@ -441,23 +449,25 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
                 // Last reference, acquire to synchronize with other threads
                 atomic::fence(Ordering::Acquire);
                 // Safety: sealed is valid, has refcount 0
-                unsafe { self.free_sealed_batch(sealed) };
+                unsafe { self.free_sealed_batch(sealed, batch) };
             }
         }
     }
 
-    /// Free all nodes in a sealed batch and deallocate the batch itself.
+    /// Free all nodes in a sealed batch and return it to the freelist.
     ///
     /// # Safety
     ///
     /// - `sealed` must be a valid SealedBatch with reference count 0
     /// - All nodes in the batch must be valid
-    unsafe fn free_sealed_batch(&self, sealed: *mut SealedBatch) {
+    unsafe fn free_sealed_batch(&self, sealed: *mut SealedBatch, batch: &mut Batch) {
         // Safety: sealed is valid
-        let batch = unsafe { &mut *sealed };
+        let sb = unsafe { &mut *sealed };
 
         // Free all nodes in the batch
-        for node in batch.nodes.drain(..) {
+        for i in 0..sb.nodes.len {
+            // Safety: i is in bounds
+            let node = unsafe { sb.nodes.get(i) };
             // Call the reclaim function
             // Safety: node.header is valid
             let data_ptr = unsafe { Header::data_ptr_from_header::<u8>(node.header) };
@@ -465,9 +475,9 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
             unsafe { (node.reclaim)(data_ptr) };
         }
 
-        // Deallocate the SealedBatch itself
-        // Safety: sealed was allocated with Box::new
-        drop(unsafe { Box::from_raw(sealed) });
+        // Return sealed batch to freelist for reuse
+        sb.next_free = batch.freelist;
+        batch.freelist = sealed;
     }
 
     /// Free all nodes in a batch without deallocating (for Drop).
@@ -478,7 +488,9 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
     /// - All nodes in the batch must be valid
     unsafe fn free_batch(&self, batch: &mut Batch) {
         // Free all nodes in the batch
-        for node in batch.nodes.drain(..) {
+        for i in 0..batch.nodes.len {
+            // Safety: i is in bounds
+            let node = unsafe { batch.nodes.get(i) };
             // Call the reclaim function
             // Safety: node.header is valid
             let data_ptr = unsafe { Header::data_ptr_from_header::<u8>(node.header) };
@@ -486,7 +498,17 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
             unsafe { (node.reclaim)(data_ptr) };
         }
 
+        batch.nodes.clear();
         batch.min_birth_era = u64::MAX;
+
+        // Free all sealed batches in the freelist
+        let mut sealed = batch.freelist;
+        while !sealed.is_null() {
+            let next = unsafe { (*sealed).next_free };
+            drop(unsafe { Box::from_raw(sealed) });
+            sealed = next;
+        }
+        batch.freelist = ptr::null_mut();
     }
 }
 
@@ -503,7 +525,7 @@ impl<const MAX_IDX: usize> Drop for Collector<MAX_IDX> {
             // Safety: we have &mut self
             let batch = unsafe { &mut *batch_cell.get() };
 
-            if !batch.nodes.is_empty() {
+            if batch.nodes.len > 0 || !batch.freelist.is_null() {
                 // Safety: we have exclusive access during drop
                 unsafe { self.free_batch(batch) };
             }
@@ -556,6 +578,7 @@ impl<const MAX_IDX: usize> Default for Reservations<MAX_IDX> {
 }
 
 /// A retired node stored in the batch.
+#[derive(Clone, Copy)]
 struct RetiredNode {
     /// Pointer to the header (and thus data).
     header: *mut Header,
@@ -563,46 +586,225 @@ struct RetiredNode {
     reclaim: unsafe fn(*mut u8),
 }
 
-/// A sealed batch that has been submitted for reclamation.
-/// This is heap-allocated and lives until ref_count reaches 0.
-struct SealedBatch {
-    /// Retired nodes in this batch.
-    nodes: Vec<RetiredNode>,
-
-    /// Links for the reservation list (one per node that needs a slot).
-    links: Vec<BatchLink>,
-
-    /// Reference count for the batch.
-    /// Uses REFC_PROTECT during retirement to prevent premature freeing.
-    ref_count: AtomicU64,
+impl Default for RetiredNode {
+    fn default() -> Self {
+        Self {
+            header: ptr::null_mut(),
+            reclaim: |_| {},
+        }
+    }
 }
 
 /// A link in the reservation list, pointing to a sealed batch.
-/// These are allocated as part of the SealedBatch's links Vec.
+#[derive(Clone, Copy)]
 struct BatchLink {
     /// Pointer to the sealed batch this link belongs to.
     batch: *mut SealedBatch,
     /// Next link in the reservation list (null if end of list).
-    next: AtomicPtr<BatchLink>,
+    next: *mut BatchLink,
+}
+
+impl Default for BatchLink {
+    fn default() -> Self {
+        Self {
+            batch: ptr::null_mut(),
+            next: ptr::null_mut(),
+        }
+    }
+}
+
+/// Get the size of chunk at given slot index.
+/// Slot 0 = CHUNK_BASE_SIZE, Slot 1 = 2*CHUNK_BASE_SIZE, etc.
+#[inline]
+const fn chunk_size(slot: usize) -> usize {
+    CHUNK_BASE_SIZE << slot
+}
+
+/// A slot-based array that grows exponentially.
+/// Each slot points to a chunk, with chunk sizes doubling.
+/// This allows growth without copying existing data.
+struct SlotArray<T> {
+    /// Array of pointers to chunks.
+    slots: [*mut T; MAX_SLOTS],
+    /// Number of allocated slots.
+    slot_count: usize,
+    /// Total number of elements across all slots.
+    len: usize,
+}
+
+impl<T: Copy + Default> SlotArray<T> {
+    /// Create a new empty slot array.
+    const fn new() -> Self {
+        Self {
+            slots: [ptr::null_mut(); MAX_SLOTS],
+            slot_count: 0,
+            len: 0,
+        }
+    }
+
+    /// Get the total capacity of allocated slots.
+    #[inline]
+    fn capacity(&self) -> usize {
+        if self.slot_count == 0 {
+            0
+        } else {
+            // Sum of geometric series: BASE * (2^n - 1)
+            CHUNK_BASE_SIZE * ((1 << self.slot_count) - 1)
+        }
+    }
+
+    /// Push an element, allocating a new chunk if needed.
+    #[inline]
+    fn push(&mut self, value: T) {
+        if self.len >= self.capacity() {
+            self.grow();
+        }
+
+        // Find which slot and offset within slot
+        let (slot, offset) = self.index_to_slot_offset(self.len);
+
+        // Safety: slot is valid and allocated
+        unsafe {
+            *self.slots[slot].add(offset) = value;
+        }
+        self.len += 1;
+    }
+
+    /// Grow by allocating the next chunk.
+    fn grow(&mut self) {
+        debug_assert!(self.slot_count < MAX_SLOTS, "SlotArray overflow");
+
+        let new_slot = self.slot_count;
+        let size = chunk_size(new_slot);
+
+        // Allocate new chunk
+        let layout = std::alloc::Layout::array::<T>(size).unwrap();
+        let ptr = unsafe { std::alloc::alloc(layout) as *mut T };
+
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+
+        // Initialize with defaults
+        unsafe {
+            for i in 0..size {
+                ptr.add(i).write(T::default());
+            }
+        }
+
+        self.slots[new_slot] = ptr;
+        self.slot_count += 1;
+    }
+
+    /// Convert a linear index to (slot, offset within slot).
+    #[inline]
+    fn index_to_slot_offset(&self, index: usize) -> (usize, usize) {
+        // Fast path for first chunk
+        if index < CHUNK_BASE_SIZE {
+            return (0, index);
+        }
+
+        // Find which slot contains this index
+        // Cumulative capacity at slot s = BASE * (2^(s+1) - 1)
+        // We need to find s such that BASE * (2^s - 1) <= index < BASE * (2^(s+1) - 1)
+        let adjusted = (index / CHUNK_BASE_SIZE) + 1;
+        let slot = (usize::BITS - adjusted.leading_zeros() - 1) as usize;
+        let prev_capacity = CHUNK_BASE_SIZE * ((1 << slot) - 1);
+        let offset = index - prev_capacity;
+
+        (slot, offset)
+    }
+
+    /// Get element at index.
+    #[inline]
+    unsafe fn get(&self, index: usize) -> T {
+        let (slot, offset) = self.index_to_slot_offset(index);
+        unsafe { *self.slots[slot].add(offset) }
+    }
+
+    /// Get a mutable pointer to element at index.
+    #[inline]
+    unsafe fn get_mut_ptr(&mut self, index: usize) -> *mut T {
+        let (slot, offset) = self.index_to_slot_offset(index);
+        unsafe { self.slots[slot].add(offset) }
+    }
+
+    /// Clear the array (keeps allocations for reuse).
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
+impl<T> Drop for SlotArray<T> {
+    fn drop(&mut self) {
+        for i in 0..self.slot_count {
+            let size = chunk_size(i);
+            let layout = std::alloc::Layout::array::<T>(size).unwrap();
+            unsafe {
+                std::alloc::dealloc(self.slots[i] as *mut u8, layout);
+            }
+        }
+    }
+}
+
+/// A sealed batch that has been submitted for reclamation.
+/// Uses slot-based arrays that grow exponentially.
+/// Pooled for reuse via next_free pointer.
+struct SealedBatch {
+    /// Retired nodes in this batch.
+    nodes: SlotArray<RetiredNode>,
+
+    /// Links for the reservation list.
+    links: SlotArray<BatchLink>,
+
+    /// Reference count for the batch.
+    ref_count: AtomicU64,
+
+    /// Next batch in the freelist (when not in use).
+    next_free: *mut SealedBatch,
+}
+
+impl SealedBatch {
+    /// Create a new empty sealed batch.
+    fn new() -> Self {
+        Self {
+            nodes: SlotArray::new(),
+            links: SlotArray::new(),
+            ref_count: AtomicU64::new(0),
+            next_free: ptr::null_mut(),
+        }
+    }
+
+    /// Reset the batch for reuse (keeps allocations).
+    fn reset(&mut self) {
+        self.nodes.clear();
+        self.links.clear();
+        self.ref_count.store(0, Ordering::Relaxed);
+    }
 }
 
 /// A batch of nodes waiting to be retired.
 ///
-/// This is the per-thread accumulation buffer. When full, nodes are moved
-/// to a SealedBatch for reclamation.
+/// This is the per-thread accumulation buffer.
+/// Uses a slot-based array that grows exponentially without copying.
 pub struct Batch {
     /// Retired nodes in this batch.
-    nodes: Vec<RetiredNode>,
+    nodes: SlotArray<RetiredNode>,
 
     /// Minimum birth era across all nodes in the batch.
     min_birth_era: u64,
+
+    /// Freelist of SealedBatches for reuse (thread-local).
+    freelist: *mut SealedBatch,
 }
 
 impl Default for Batch {
     fn default() -> Self {
         Self {
-            nodes: Vec::new(),
+            nodes: SlotArray::new(),
             min_birth_era: u64::MAX,
+            freelist: ptr::null_mut(),
         }
     }
 }
@@ -686,9 +888,9 @@ mod tests {
         }
     }
 
-    /// Test batch Vec-based storage
+    /// Test batch SlotArray storage
     #[test]
-    fn test_batch_vec_storage() {
+    fn test_batch_slot_array_storage() {
         use crate::crystalline_box::CrystallineBox;
         use std::cell::UnsafeCell;
 
@@ -712,7 +914,7 @@ mod tests {
             }
         }
 
-        // Store headers in batch Vec
+        // Store headers in batch using push
         unsafe {
             let b = &mut *batch.get();
             b.nodes.push(RetiredNode { header: header1, reclaim });
@@ -723,27 +925,29 @@ mod tests {
         // Verify we can read back the values
         unsafe {
             let b = &*batch.get();
-            assert_eq!(b.nodes.len(), 2);
+            assert_eq!(b.nodes.len, 2);
 
-            let data_ptr1 = Header::data_ptr_from_header::<u64>(b.nodes[0].header);
+            let data_ptr1 = Header::data_ptr_from_header::<u64>(b.nodes.get(0).header);
             assert_eq!(*data_ptr1, 11);
 
-            let data_ptr2 = Header::data_ptr_from_header::<u64>(b.nodes[1].header);
+            let data_ptr2 = Header::data_ptr_from_header::<u64>(b.nodes.get(1).header);
             assert_eq!(*data_ptr2, 22);
         }
 
         // Free nodes
         unsafe {
             let b = &mut *batch.get();
-            for node in b.nodes.drain(..) {
+            for i in 0..b.nodes.len {
+                let node = b.nodes.get(i);
                 let data_ptr = Header::data_ptr_from_header::<u8>(node.header);
                 (node.reclaim)(data_ptr);
             }
+            b.nodes.clear();
             b.min_birth_era = u64::MAX;
         }
     }
 
-    /// Test retire and flush flow with new Vec-based batch
+    /// Test retire and flush flow with SlotArray batch
     #[test]
     fn test_retire_and_flush() {
         use crate::crystalline_box::CrystallineBox;
@@ -776,7 +980,7 @@ mod tests {
         // Verify batch has nodes
         unsafe {
             let batch = &*collector.batches.load().get();
-            assert_eq!(batch.nodes.len(), 2);
+            assert_eq!(batch.nodes.len, 2);
         }
 
         // Flush should process the batch
