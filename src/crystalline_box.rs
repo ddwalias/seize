@@ -2,8 +2,8 @@
 //!
 //! This module provides `CrystallineBox<T>`, a Box-like smart pointer that
 //! allocates objects with a hidden header placed immediately before the data.
-//! The header contains metadata for memory reclamation (birth era, reference
-//! counts, batch links, etc.).
+//! The header contains only the birth era (1 word / 8 bytes) - all other
+//! reclamation metadata is stored in the Batch structure.
 
 use crate::header::Header;
 
@@ -23,7 +23,7 @@ use std::{fmt, hash};
 ///
 /// ```text
 /// +-------------------+
-/// | Header (32 bytes) |  <- Allocation start
+/// | Header (8 bytes)  |  <- Allocation start (birth_era only)
 /// +-------------------+
 /// | Padding (if any)  |  <- For T's alignment
 /// +-------------------+
