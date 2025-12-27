@@ -387,13 +387,8 @@ fn collector_eq() {
     let a = Collector::<2>::new();
     let b = Collector::<2>::new();
 
-    assert!(Collector::ptr_eq(&a, &a));
-    assert!(!Collector::ptr_eq(&a, &b));
-
     let handle_a = a.handle();
     let guard_a = handle_a.pin(0);
-    assert!(Collector::ptr_eq(guard_a.collector().unwrap(), &a));
-    assert!(!Collector::ptr_eq(guard_a.collector().unwrap(), &b));
 
     // Unprotected guard has no collector
     let unprotected = unsafe { Guard::<2>::unprotected() };

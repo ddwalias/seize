@@ -188,7 +188,7 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
     /// Pin a reservation slot, returning true if this is the first pin.
     ///
     /// The slot is marked as active (list = null instead of INVPTR).
-    #[inline]
+    #[inline(always)]
     pub fn pin(&self, index: usize) {
         debug_assert!(index < MAX_IDX, "index out of bounds");
 
@@ -203,9 +203,6 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
             // First guard for this slot - mark as active AND set current era
             // This ensures try_retire sees our current era even before first protect()
             let curr_epoch = self.epoch.load(Ordering::Relaxed);
-
-            // Use Relaxed stores followed by SeqCst fence
-            // This is equivalent to SeqCst store but may compile better
             slot.era.store(curr_epoch, Ordering::Relaxed);
             slot.list.store(ptr::null_mut(), Ordering::Relaxed);
             atomic::fence(Ordering::SeqCst);
@@ -215,7 +212,7 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
     /// Pin a reservation slot and return a cached slot handle.
     ///
     /// The returned handle can be used with `protect_fast` to avoid TLS lookups.
-    #[inline]
+    #[inline(always)]
     pub fn pin_cached(&self, index: usize) -> CachedSlot {
         debug_assert!(index < MAX_IDX, "index out of bounds");
 
@@ -234,10 +231,6 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
 
         if guards == 0 {
             // First guard for this slot - mark as active AND set current era
-            // This ensures try_retire sees our current era even before first protect()
-
-            // Use Relaxed stores followed by SeqCst fence
-            // This is equivalent to SeqCst store but may compile better
             slot_ref.era.store(curr_epoch, Ordering::Relaxed);
             slot_ref.list.store(ptr::null_mut(), Ordering::Relaxed);
             atomic::fence(Ordering::SeqCst);
@@ -251,7 +244,7 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
     }
 
     /// Unpin a reservation slot, traversing any accumulated nodes.
-    #[inline]
+    #[inline(always)]
     pub fn unpin(&self, index: usize) {
         debug_assert!(index < MAX_IDX, "index out of bounds");
 
@@ -262,22 +255,14 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
         slot.guards.set(guards - 1);
 
         if guards == 1 {
-            // Last guard for this slot - mark as inactive
-            // Fast path: if list is null (empty), just store INVPTR with Release
-            // This avoids the more expensive swap in the common case
-            let list_val = slot.list.load(Ordering::Relaxed);
-            if list_val.is_null() {
-                // Empty list - just mark as inactive with Release
-                slot.list.store(Reservation::INVPTR, Ordering::Release);
-            } else if list_val != Reservation::INVPTR {
-                // Non-empty list - need swap to get nodes for traversal
-                let head = slot.list.swap(Reservation::INVPTR, Ordering::AcqRel);
-                if !head.is_null() && head != Reservation::INVPTR {
-                    // Safety: head is a valid reservation list of BatchLinks
-                    unsafe { self.traverse(head) };
-                }
+            // Last guard for this slot - mark as inactive and get any nodes
+            // AcqRel: Release our writes, Acquire any nodes from try_retire
+            let head = slot.list.swap(Reservation::INVPTR, Ordering::AcqRel);
+
+            if !head.is_null() && head != Reservation::INVPTR {
+                // Safety: head is a valid reservation list of BatchLinks
+                unsafe { self.traverse(head) };
             }
-            // If list_val == INVPTR, we're already inactive (shouldn't happen normally)
         }
     }
 
@@ -286,7 +271,7 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
     /// # Safety
     ///
     /// The slot pointer must be valid and come from this collector.
-    #[inline]
+    #[inline(always)]
     pub unsafe fn unpin_cached(&self, slot: *const Reservation) {
         // Safety: caller guarantees slot is valid
         let slot = unsafe { &*slot };
@@ -295,22 +280,14 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
         slot.guards.set(guards - 1);
 
         if guards == 1 {
-            // Last guard for this slot - mark as inactive
-            // Fast path: if list is null (empty), just store INVPTR with Release
-            // This avoids the more expensive swap in the common case
-            let list_val = slot.list.load(Ordering::Relaxed);
-            if list_val.is_null() {
-                // Empty list - just mark as inactive with Release
-                slot.list.store(Reservation::INVPTR, Ordering::Release);
-            } else if list_val != Reservation::INVPTR {
-                // Non-empty list - need swap to get nodes for traversal
-                let head = slot.list.swap(Reservation::INVPTR, Ordering::AcqRel);
-                if !head.is_null() && head != Reservation::INVPTR {
-                    // Safety: head is a valid reservation list of BatchLinks
-                    unsafe { self.traverse(head) };
-                }
+            // Last guard for this slot - mark as inactive and get any nodes
+            // AcqRel: Release our writes, Acquire any nodes from try_retire
+            let head = slot.list.swap(Reservation::INVPTR, Ordering::AcqRel);
+
+            if !head.is_null() && head != Reservation::INVPTR {
+                // Safety: head is a valid reservation list of BatchLinks
+                unsafe { self.traverse(head) };
             }
-            // If list_val == INVPTR, we're already inactive (shouldn't happen normally)
         }
     }
 
@@ -596,7 +573,7 @@ impl<const MAX_IDX: usize> Default for Collector<MAX_IDX> {
 
 impl<const MAX_IDX: usize> Drop for Collector<MAX_IDX> {
     fn drop(&mut self) {
-        // Free any remaining batches
+        // Free any remaining batches (nodes that weren't sealed yet)
         for batch_cell in self.batches.iter() {
             // Safety: we have &mut self
             let batch = unsafe { &mut *batch_cell.get() };
@@ -611,12 +588,10 @@ impl<const MAX_IDX: usize> Drop for Collector<MAX_IDX> {
 
 /// Per-slot reservation state.
 pub(crate) struct Reservation {
-    /// Head of the reservation list (indices into the batch's nodes Vec).
+    /// Head of the reservation list.
     /// - INVPTR: slot is inactive
-    /// - 0: slot is active, list is empty (null represented as 0, valid indices start at 1)
-    /// - other: slot is active, value is (batch_ptr, index+1) encoded
-    ///
-    /// Actually stores a pointer to BatchLink which contains the batch and next index.
+    /// - null: slot is active, list is empty
+    /// - other: slot is active, points to BatchLink list
     list: AtomicPtr<BatchLink>,
 
     /// Era this slot last accessed a pointer in.

@@ -68,7 +68,6 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 /// ```
 pub struct Collector<const MAX_IDX: usize = { raw::DEFAULT_MAX_IDX }> {
     raw: raw::Collector<MAX_IDX>,
-    unique: *mut u8,
 }
 
 // Safety: Collector is designed for concurrent use
@@ -76,8 +75,8 @@ unsafe impl<const MAX_IDX: usize> Send for Collector<MAX_IDX> {}
 unsafe impl<const MAX_IDX: usize> Sync for Collector<MAX_IDX> {}
 
 impl<const MAX_IDX: usize> Collector<MAX_IDX> {
-    const DEFAULT_EPOCH_FREQ: NonZeroU64 = NonZeroU64::new(110).unwrap();
-    const DEFAULT_RETIRE_FREQ: usize = 120;
+    const DEFAULT_EPOCH_FREQ: NonZeroU64 = NonZeroU64::new(32).unwrap();
+    const DEFAULT_RETIRE_FREQ: usize = 128;
 
     /// Creates a new collector with default settings.
     pub fn new() -> Self {
@@ -91,7 +90,6 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
                 Self::DEFAULT_EPOCH_FREQ,
                 Self::DEFAULT_RETIRE_FREQ,
             ),
-            unique: Box::into_raw(Box::new(0u8)),
         }
     }
 
@@ -131,28 +129,6 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
             collector: self,
             _marker: PhantomData,
         }
-    }
-
-    /// Returns true if both references point to the same collector.
-    pub fn ptr_eq(this: &Collector<MAX_IDX>, other: &Collector<MAX_IDX>) -> bool {
-        ptr::eq(this.unique, other.unique)
-    }
-}
-
-impl<const MAX_IDX: usize> Drop for Collector<MAX_IDX> {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = Box::from_raw(self.unique);
-        }
-    }
-}
-
-impl<const MAX_IDX: usize> Clone for Collector<MAX_IDX> {
-    /// Creates a new independent collector with the same configuration.
-    fn clone(&self) -> Self {
-        Collector::new()
-            .epoch_frequency(self.raw.epoch_frequency)
-            .retire_frequency(self.raw.retire_freq)
     }
 }
 
@@ -231,9 +207,10 @@ impl<'a, const MAX_IDX: usize> LocalHandle<'a, MAX_IDX> {
     /// let ptr = guard.protect(&atomic);
     /// // ptr is safe to dereference while guard is alive
     /// ```
-    #[inline]
+    #[inline(always)]
     pub fn pin(&self, index: usize) -> Guard<'a, MAX_IDX> {
-        assert!(
+        // Use debug_assert in hot path, panic only in debug builds
+        debug_assert!(
             index < MAX_IDX,
             "index {} out of bounds (max {})",
             index,
@@ -461,6 +438,7 @@ impl<'a, const MAX_IDX: usize> Guard<'a, MAX_IDX> {
 }
 
 impl<const MAX_IDX: usize> Drop for Guard<'_, MAX_IDX> {
+    #[inline(always)]
     fn drop(&mut self) {
         if !self.collector.is_null() {
             // Safety: collector is valid when not null
