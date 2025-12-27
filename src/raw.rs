@@ -868,7 +868,10 @@ mod tests {
     #[test]
     fn test_reservation_initial_state() {
         let reservation = Reservation::default();
-        assert_eq!(reservation.list.load(Ordering::Relaxed), Reservation::INVPTR);
+        assert_eq!(
+            reservation.list.load(Ordering::Relaxed),
+            Reservation::INVPTR
+        );
         assert_eq!(reservation.era.load(Ordering::Relaxed), 0);
         assert_eq!(reservation.guards.get(), 0);
     }
@@ -934,8 +937,14 @@ mod tests {
         // Store headers in batch using push
         unsafe {
             let b = &mut *batch.get();
-            b.nodes.push(RetiredNode { header: header1, reclaim });
-            b.nodes.push(RetiredNode { header: header2, reclaim });
+            b.nodes.push(RetiredNode {
+                header: header1,
+                reclaim,
+            });
+            b.nodes.push(RetiredNode {
+                header: header2,
+                reclaim,
+            });
             b.min_birth_era = 0;
         }
 
