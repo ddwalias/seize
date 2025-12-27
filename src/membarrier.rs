@@ -34,8 +34,8 @@
 //!
 //! Use this crate as follows:
 //!
-//! ```
-//! extern crate membarrier;
+//! ```ignore
+//! use seize::membarrier;
 //! use std::sync::atomic::{fence, Ordering};
 //!
 //! membarrier::light();     // light-weight barrier
@@ -76,13 +76,17 @@ macro_rules! fatal_assert {
     };
 }
 
-#[cfg(all(target_os = "linux"))]
+// Use default (SeqCst fence) for Miri since it doesn't support syscalls
+#[cfg(miri)]
+pub use default::*;
+
+#[cfg(all(target_os = "linux", not(miri)))]
 pub use linux::*;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(miri)))]
 pub use windows::*;
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", miri)))]
 pub use default::*;
 
 #[allow(dead_code)]

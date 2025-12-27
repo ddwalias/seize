@@ -18,13 +18,14 @@
 //! reclaim functions, batch links) is stored in pooled SealedBatch structures.
 
 use crate::header::Header;
+use crate::membarrier;
 use crate::tls::ThreadLocal;
 use crate::utils::CachePadded;
 
 use std::cell::{Cell, UnsafeCell};
 use std::num::NonZeroU64;
 use std::ptr;
-use std::sync::atomic::{self, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicPtr, AtomicU64, Ordering};
 
 /// Marker value indicating an inactive thread reservation.
 ///
@@ -205,7 +206,8 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
             let curr_epoch = self.epoch.load(Ordering::Relaxed);
             slot.era.store(curr_epoch, Ordering::Relaxed);
             slot.list.store(ptr::null_mut(), Ordering::Relaxed);
-            atomic::fence(Ordering::SeqCst);
+            // Light barrier pairs with heavy barrier in try_retire
+            membarrier::light();
         }
     }
 
@@ -233,7 +235,8 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
             // First guard for this slot - mark as active AND set current era
             slot_ref.era.store(curr_epoch, Ordering::Relaxed);
             slot_ref.list.store(ptr::null_mut(), Ordering::Relaxed);
-            atomic::fence(Ordering::SeqCst);
+            // Light barrier pairs with heavy barrier in try_retire
+            membarrier::light();
         }
 
         CachedSlot {
@@ -328,8 +331,9 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
     ///
     /// This is the core retirement algorithm from the paper.
     pub fn try_retire(&self, batch: &mut Batch) {
-        // SeqCst fence establishes total order with pin operations
-        atomic::fence(Ordering::SeqCst);
+        // Heavy barrier pairs with light barriers in pin operations
+        // This ensures we see all slot updates from threads that pinned
+        membarrier::heavy();
 
         let node_count = batch.nodes.len;
         if node_count == 0 {
@@ -376,7 +380,7 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
         }
 
         // Acquire fence pairs with release in slot updates
-        atomic::fence(Ordering::Acquire);
+        fence(Ordering::Acquire);
 
         // Single pass: attach links to reservation lists
         let mut link_index = 0;
@@ -435,7 +439,7 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
                         }
                         Err(_) => {
                             // Lost race, acquire new head and retry
-                            atomic::fence(Ordering::Acquire);
+                            fence(Ordering::Acquire);
                             continue;
                         }
                     }
@@ -454,7 +458,7 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
 
         if new_count == 0 {
             // All threads have traversed (or no active threads), free the batch
-            atomic::fence(Ordering::Acquire);
+            fence(Ordering::Acquire);
             // Safety: sealed has refcount 0
             unsafe { self.free_sealed_batch(sealed, batch) };
         }
@@ -500,7 +504,7 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
             let ref_count = unsafe { ptr::addr_of!((*sealed).ref_count) };
             if unsafe { (*ref_count).fetch_sub(1, Ordering::Release) } == 1 {
                 // Last reference, acquire to synchronize with other threads
-                atomic::fence(Ordering::Acquire);
+                fence(Ordering::Acquire);
                 // Safety: sealed is valid, has refcount 0
                 unsafe { self.free_sealed_batch(sealed, batch) };
             }
