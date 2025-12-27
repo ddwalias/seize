@@ -39,13 +39,8 @@ const INVPTR: usize = usize::MAX;
 /// we're still setting up the reference counts.
 const REFC_PROTECT: u64 = 1 << 63;
 
-/// Base size of the first chunk in the slot array.
+/// Initial chunk size for batch arrays.
 const CHUNK_BASE_SIZE: usize = 32;
-
-/// Maximum number of slots (chunks) in the slot array.
-/// Total capacity = BASE_SIZE * (2^MAX_SLOTS - 1)
-/// With BASE=32, MAX_SLOTS=8: capacity = 32 * 255 = 8160 nodes
-const MAX_SLOTS: usize = 8;
 
 /// Threshold for trying to retire (number of nodes).
 const RETIRE_THRESHOLD: usize = 128;
@@ -72,7 +67,7 @@ pub struct CachedSlot {
 
 impl CachedSlot {
     /// Load a pointer with protection using the cached slot.
-    #[inline]
+    #[inline(always)]
     pub fn protect<T>(&self, ptr: &AtomicPtr<T>) -> *mut T {
         // Safety: epoch is valid for the lifetime of the guard
         let epoch = unsafe { &*self.epoch };
@@ -87,7 +82,9 @@ impl CachedSlot {
             // This ensures try_retire sees our current era before we access any pointers
             // Safety: slot is valid for the lifetime of the guard
             let slot = unsafe { &*self.slot };
-            slot.era.store(curr_era, Ordering::SeqCst);
+            // Release store + light barrier pairs with heavy barrier in try_retire
+            slot.era.store(curr_era, Ordering::Release);
+            membarrier::light();
             self.last_epoch.set(curr_era);
         }
 
@@ -96,7 +93,7 @@ impl CachedSlot {
     }
 
     /// Get the slot pointer for unpin optimization.
-    #[inline]
+    #[inline(always)]
     pub fn slot_ptr(&self) -> *const Reservation {
         self.slot
     }
@@ -483,6 +480,7 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
     /// # Safety
     ///
     /// `list` must be a valid reservation list head of BatchLinks.
+    #[cold]
     unsafe fn traverse(&self, mut list: *mut BatchLink) {
         // Get current thread's batch for freelist access
         let batch = unsafe { &mut *self.batches.load().get() };
@@ -517,6 +515,7 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
     ///
     /// - `sealed` must be a valid SealedBatch with reference count 0
     /// - All nodes in the batch must be valid
+    #[cold]
     unsafe fn free_sealed_batch(&self, sealed: *mut SealedBatch, batch: &mut Batch) {
         // Safety: sealed is valid
         let sb = unsafe { &mut *sealed };
@@ -668,150 +667,114 @@ impl Default for BatchLink {
     }
 }
 
-/// Get the size of chunk at given slot index.
-/// Slot 0 = CHUNK_BASE_SIZE, Slot 1 = 2*CHUNK_BASE_SIZE, etc.
-#[inline]
-const fn chunk_size(slot: usize) -> usize {
-    CHUNK_BASE_SIZE << slot
-}
+/// Maximum batch capacity - enough for typical workloads.
+const BATCH_CAPACITY: usize = 256;
 
-/// A slot-based array that grows exponentially.
-/// Each slot points to a chunk, with chunk sizes doubling.
-/// This allows growth without copying existing data.
-struct SlotArray<T> {
-    /// Array of pointers to chunks.
-    slots: [*mut T; MAX_SLOTS],
-    /// Number of allocated slots.
-    slot_count: usize,
-    /// Total number of elements across all slots.
+/// A simple growable array optimized for batch operations.
+/// Uses a single allocation that grows as needed, reused across batch cycles.
+struct BatchArray<T> {
+    /// Pointer to the data.
+    data: *mut T,
+    /// Current capacity.
+    capacity: usize,
+    /// Number of elements.
     len: usize,
 }
 
-impl<T: Copy + Default> SlotArray<T> {
-    /// Create a new empty slot array.
+impl<T: Copy + Default> BatchArray<T> {
+    /// Create a new empty array.
     const fn new() -> Self {
         Self {
-            slots: [ptr::null_mut(); MAX_SLOTS],
-            slot_count: 0,
+            data: ptr::null_mut(),
+            capacity: 0,
             len: 0,
         }
     }
 
-    /// Get the total capacity of allocated slots.
-    #[inline]
-    fn capacity(&self) -> usize {
-        if self.slot_count == 0 {
-            0
-        } else {
-            // Sum of geometric series: BASE * (2^n - 1)
-            CHUNK_BASE_SIZE * ((1 << self.slot_count) - 1)
-        }
-    }
-
-    /// Push an element, allocating a new chunk if needed.
+    /// Push an element, growing if needed.
     #[inline]
     fn push(&mut self, value: T) {
-        if self.len >= self.capacity() {
+        if self.len >= self.capacity {
             self.grow();
         }
-
-        // Find which slot and offset within slot
-        let (slot, offset) = self.index_to_slot_offset(self.len);
-
-        // Safety: slot is valid and allocated
         unsafe {
-            *self.slots[slot].add(offset) = value;
+            *self.data.add(self.len) = value;
         }
         self.len += 1;
     }
 
-    /// Grow by allocating the next chunk.
+    /// Grow the array, doubling capacity or starting at CHUNK_BASE_SIZE.
+    #[cold]
     fn grow(&mut self) {
-        debug_assert!(self.slot_count < MAX_SLOTS, "SlotArray overflow");
+        let new_capacity = if self.capacity == 0 {
+            CHUNK_BASE_SIZE
+        } else {
+            self.capacity.saturating_mul(2).min(BATCH_CAPACITY)
+        };
 
-        let new_slot = self.slot_count;
-        let size = chunk_size(new_slot);
+        let layout = std::alloc::Layout::array::<T>(new_capacity).unwrap();
+        let new_data = unsafe { std::alloc::alloc(layout) as *mut T };
 
-        // Allocate new chunk
-        let layout = std::alloc::Layout::array::<T>(size).unwrap();
-        let ptr = unsafe { std::alloc::alloc(layout) as *mut T };
-
-        if ptr.is_null() {
+        if new_data.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
 
-        // Initialize with defaults
-        unsafe {
-            for i in 0..size {
-                ptr.add(i).write(T::default());
+        // Copy existing data
+        if !self.data.is_null() {
+            unsafe {
+                ptr::copy_nonoverlapping(self.data, new_data, self.len);
+            }
+            // Free old allocation
+            let old_layout = std::alloc::Layout::array::<T>(self.capacity).unwrap();
+            unsafe {
+                std::alloc::dealloc(self.data as *mut u8, old_layout);
             }
         }
 
-        self.slots[new_slot] = ptr;
-        self.slot_count += 1;
-    }
-
-    /// Convert a linear index to (slot, offset within slot).
-    #[inline]
-    fn index_to_slot_offset(&self, index: usize) -> (usize, usize) {
-        // Fast path for first chunk
-        if index < CHUNK_BASE_SIZE {
-            return (0, index);
-        }
-
-        // Find which slot contains this index
-        // Cumulative capacity at slot s = BASE * (2^(s+1) - 1)
-        // We need to find s such that BASE * (2^s - 1) <= index < BASE * (2^(s+1) - 1)
-        let adjusted = (index / CHUNK_BASE_SIZE) + 1;
-        let slot = (usize::BITS - adjusted.leading_zeros() - 1) as usize;
-        let prev_capacity = CHUNK_BASE_SIZE * ((1 << slot) - 1);
-        let offset = index - prev_capacity;
-
-        (slot, offset)
+        self.data = new_data;
+        self.capacity = new_capacity;
     }
 
     /// Get element at index.
     #[inline]
     unsafe fn get(&self, index: usize) -> T {
-        let (slot, offset) = self.index_to_slot_offset(index);
-        unsafe { *self.slots[slot].add(offset) }
+        debug_assert!(index < self.len);
+        unsafe { *self.data.add(index) }
     }
 
     /// Get a mutable pointer to element at index.
     #[inline]
     unsafe fn get_mut_ptr(&mut self, index: usize) -> *mut T {
-        let (slot, offset) = self.index_to_slot_offset(index);
-        unsafe { self.slots[slot].add(offset) }
+        debug_assert!(index < self.len);
+        unsafe { self.data.add(index) }
     }
 
-    /// Clear the array (keeps allocations for reuse).
+    /// Clear the array (keeps allocation for reuse).
     #[inline]
     fn clear(&mut self) {
         self.len = 0;
     }
 }
 
-impl<T> Drop for SlotArray<T> {
+impl<T> Drop for BatchArray<T> {
     fn drop(&mut self) {
-        for i in 0..self.slot_count {
-            let size = chunk_size(i);
-            let layout = std::alloc::Layout::array::<T>(size).unwrap();
+        if !self.data.is_null() {
+            let layout = std::alloc::Layout::array::<T>(self.capacity).unwrap();
             unsafe {
-                std::alloc::dealloc(self.slots[i] as *mut u8, layout);
+                std::alloc::dealloc(self.data as *mut u8, layout);
             }
         }
     }
 }
 
 /// A sealed batch that has been submitted for reclamation.
-/// Uses slot-based arrays that grow exponentially.
 /// Pooled for reuse via next_free pointer.
 struct SealedBatch {
     /// Retired nodes in this batch.
-    nodes: SlotArray<RetiredNode>,
+    nodes: BatchArray<RetiredNode>,
 
     /// Links for the reservation list.
-    links: SlotArray<BatchLink>,
+    links: BatchArray<BatchLink>,
 
     /// Reference count for the batch.
     ref_count: AtomicU64,
@@ -824,8 +787,8 @@ impl SealedBatch {
     /// Create a new empty sealed batch.
     fn new() -> Self {
         Self {
-            nodes: SlotArray::new(),
-            links: SlotArray::new(),
+            nodes: BatchArray::new(),
+            links: BatchArray::new(),
             ref_count: AtomicU64::new(0),
             next_free: ptr::null_mut(),
         }
@@ -842,10 +805,9 @@ impl SealedBatch {
 /// A batch of nodes waiting to be retired.
 ///
 /// This is the per-thread accumulation buffer.
-/// Uses a slot-based array that grows exponentially without copying.
 pub struct Batch {
     /// Retired nodes in this batch.
-    nodes: SlotArray<RetiredNode>,
+    nodes: BatchArray<RetiredNode>,
 
     /// Minimum birth era across all nodes in the batch.
     min_birth_era: u64,
@@ -857,7 +819,7 @@ pub struct Batch {
 impl Default for Batch {
     fn default() -> Self {
         Self {
-            nodes: SlotArray::new(),
+            nodes: BatchArray::new(),
             min_birth_era: u64::MAX,
             freelist: ptr::null_mut(),
         }
