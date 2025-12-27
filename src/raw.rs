@@ -79,20 +79,19 @@ impl CachedSlot {
         // Load current epoch
         let curr_era = epoch.load(Ordering::Relaxed);
 
-        // Load the pointer - this can execute in parallel with epoch comparison
-        let result = ptr.load(Ordering::Acquire);
-
         // Fast path: if epoch hasn't changed since last check, skip slot access
         let last = self.last_epoch.get();
         if curr_era != last {
-            // Epoch changed - update slot era
+            // Epoch changed - update slot era BEFORE loading the pointer
+            // This ensures try_retire sees our current era before we access any pointers
             // Safety: slot is valid for the lifetime of the guard
             let slot = unsafe { &*self.slot };
             slot.era.store(curr_era, Ordering::SeqCst);
             self.last_epoch.set(curr_era);
         }
 
-        result
+        // Load the pointer AFTER era is updated
+        ptr.load(Ordering::Acquire)
     }
 
     /// Get the slot pointer for unpin optimization.
@@ -201,8 +200,11 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
         slot.guards.set(guards + 1);
 
         if guards == 0 {
-            // First guard for this slot - mark as active
+            // First guard for this slot - mark as active AND set current era
+            // This ensures try_retire sees our current era even before first protect()
             // SeqCst: establish total order with fence in try_retire
+            let curr_epoch = self.epoch.load(Ordering::Relaxed);
+            slot.era.store(curr_epoch, Ordering::SeqCst);
             slot.list.store(ptr::null_mut(), Ordering::SeqCst);
         }
     }
@@ -224,14 +226,16 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
         let guards = slot_ref.guards.get();
         slot_ref.guards.set(guards + 1);
 
+        // Get current epoch for cache
+        let curr_epoch = self.epoch.load(Ordering::Relaxed);
+
         if guards == 0 {
-            // First guard for this slot - mark as active
+            // First guard for this slot - mark as active AND set current era
+            // This ensures try_retire sees our current era even before first protect()
             // SeqCst: establish total order with fence in try_retire
+            slot_ref.era.store(curr_epoch, Ordering::SeqCst);
             slot_ref.list.store(ptr::null_mut(), Ordering::SeqCst);
         }
-
-        // Get current epoch for cache - this avoids slot.era update on first protect()
-        let curr_epoch = self.epoch.load(Ordering::Relaxed);
 
         CachedSlot {
             slot,
@@ -397,9 +401,10 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
                 }
 
                 // Safety: sealed is valid, link_index is in bounds
+                // Use raw pointer access to avoid aliasing issues with ref_count
                 let link_ptr = unsafe {
-                    let sb = &mut *sealed;
-                    sb.links.get_mut_ptr(link_index)
+                    let links_ptr = ptr::addr_of_mut!((*sealed).links);
+                    (*links_ptr).get_mut_ptr(link_index)
                 };
                 link_index += 1;
 
@@ -441,9 +446,10 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
 
         // Update reference count
         // Safety: sealed is valid
+        // Use raw pointer access to avoid aliasing issues with concurrent traversals
         let prev = unsafe {
-            let sb = &mut *sealed;
-            sb.ref_count.fetch_add(active_count as u64, Ordering::Release)
+            let ref_count_ptr = ptr::addr_of!((*sealed).ref_count);
+            (*ref_count_ptr).fetch_add(active_count as u64, Ordering::Release)
         };
         let new_count = (prev as i64).wrapping_add(active_count);
 
@@ -491,8 +497,9 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
 
             // Decrement reference count
             // Safety: sealed is valid
-            let ref_count = unsafe { &(*sealed).ref_count };
-            if ref_count.fetch_sub(1, Ordering::Release) == 1 {
+            // Use raw pointer access to avoid aliasing issues with concurrent try_retire
+            let ref_count = unsafe { ptr::addr_of!((*sealed).ref_count) };
+            if unsafe { (*ref_count).fetch_sub(1, Ordering::Release) } == 1 {
                 // Last reference, acquire to synchronize with other threads
                 atomic::fence(Ordering::Acquire);
                 // Safety: sealed is valid, has refcount 0

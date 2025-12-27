@@ -9,12 +9,16 @@ repository = "https://github.com/ibraheemdev/seize"
 keywords = ["lock-free", "atomic", "garbage"]
 categories = ["concurrency", "memory-management"]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(miri)'] }
+
 [dependencies]
 
 [dev-dependencies]
 criterion = "0.8.1"
 crossbeam-epoch = "0.9.18"
 haphazard = { git = "https://github.com/jonhoo/haphazard", rev = "f5d573a2a22c52f9850246235b5ee4f098de401e" }
+loom = "0.7"
 
 [[bench]]
 name = "stack"
