@@ -202,10 +202,13 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
         if guards == 0 {
             // First guard for this slot - mark as active AND set current era
             // This ensures try_retire sees our current era even before first protect()
-            // SeqCst: establish total order with fence in try_retire
             let curr_epoch = self.epoch.load(Ordering::Relaxed);
-            slot.era.store(curr_epoch, Ordering::SeqCst);
-            slot.list.store(ptr::null_mut(), Ordering::SeqCst);
+
+            // Use Relaxed stores followed by SeqCst fence
+            // This is equivalent to SeqCst store but may compile better
+            slot.era.store(curr_epoch, Ordering::Relaxed);
+            slot.list.store(ptr::null_mut(), Ordering::Relaxed);
+            atomic::fence(Ordering::SeqCst);
         }
     }
 
@@ -232,9 +235,12 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
         if guards == 0 {
             // First guard for this slot - mark as active AND set current era
             // This ensures try_retire sees our current era even before first protect()
-            // SeqCst: establish total order with fence in try_retire
-            slot_ref.era.store(curr_epoch, Ordering::SeqCst);
-            slot_ref.list.store(ptr::null_mut(), Ordering::SeqCst);
+
+            // Use Relaxed stores followed by SeqCst fence
+            // This is equivalent to SeqCst store but may compile better
+            slot_ref.era.store(curr_epoch, Ordering::Relaxed);
+            slot_ref.list.store(ptr::null_mut(), Ordering::Relaxed);
+            atomic::fence(Ordering::SeqCst);
         }
 
         CachedSlot {
@@ -256,14 +262,22 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
         slot.guards.set(guards - 1);
 
         if guards == 1 {
-            // Last guard for this slot - mark as inactive and traverse
-            // AcqRel: release critical section, acquire any new nodes
-            let head = slot.list.swap(Reservation::INVPTR, Ordering::AcqRel);
-
-            if !head.is_null() && head != Reservation::INVPTR {
-                // Safety: head is a valid reservation list of BatchLinks
-                unsafe { self.traverse(head) };
+            // Last guard for this slot - mark as inactive
+            // Fast path: if list is null (empty), just store INVPTR with Release
+            // This avoids the more expensive swap in the common case
+            let list_val = slot.list.load(Ordering::Relaxed);
+            if list_val.is_null() {
+                // Empty list - just mark as inactive with Release
+                slot.list.store(Reservation::INVPTR, Ordering::Release);
+            } else if list_val != Reservation::INVPTR {
+                // Non-empty list - need swap to get nodes for traversal
+                let head = slot.list.swap(Reservation::INVPTR, Ordering::AcqRel);
+                if !head.is_null() && head != Reservation::INVPTR {
+                    // Safety: head is a valid reservation list of BatchLinks
+                    unsafe { self.traverse(head) };
+                }
             }
+            // If list_val == INVPTR, we're already inactive (shouldn't happen normally)
         }
     }
 
@@ -281,14 +295,22 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
         slot.guards.set(guards - 1);
 
         if guards == 1 {
-            // Last guard for this slot - mark as inactive and traverse
-            // AcqRel: release critical section, acquire any new nodes
-            let head = slot.list.swap(Reservation::INVPTR, Ordering::AcqRel);
-
-            if !head.is_null() && head != Reservation::INVPTR {
-                // Safety: head is a valid reservation list of BatchLinks
-                unsafe { self.traverse(head) };
+            // Last guard for this slot - mark as inactive
+            // Fast path: if list is null (empty), just store INVPTR with Release
+            // This avoids the more expensive swap in the common case
+            let list_val = slot.list.load(Ordering::Relaxed);
+            if list_val.is_null() {
+                // Empty list - just mark as inactive with Release
+                slot.list.store(Reservation::INVPTR, Ordering::Release);
+            } else if list_val != Reservation::INVPTR {
+                // Non-empty list - need swap to get nodes for traversal
+                let head = slot.list.swap(Reservation::INVPTR, Ordering::AcqRel);
+                if !head.is_null() && head != Reservation::INVPTR {
+                    // Safety: head is a valid reservation list of BatchLinks
+                    unsafe { self.traverse(head) };
+                }
             }
+            // If list_val == INVPTR, we're already inactive (shouldn't happen normally)
         }
     }
 
