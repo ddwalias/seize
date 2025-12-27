@@ -58,10 +58,58 @@ const DEFAULT_RETIRE_FREQ: usize = 120;
 /// Default frequency of era advancement.
 const DEFAULT_EPOCH_FREQ: u64 = 110;
 
+/// Cached slot handle for fast protect operations.
+///
+/// This caches the TLS lookup result to avoid repeated lookups
+/// in the hot path.
+pub struct CachedSlot {
+    slot: *const Reservation,
+    epoch: *const AtomicU64,
+    /// Last known epoch value - avoids redundant slot era loads
+    last_epoch: Cell<u64>,
+}
+
+impl CachedSlot {
+    /// Load a pointer with protection using the cached slot.
+    #[inline]
+    pub fn protect<T>(&self, ptr: &AtomicPtr<T>) -> *mut T {
+        // Safety: epoch is valid for the lifetime of the guard
+        let epoch = unsafe { &*self.epoch };
+
+        // Load current epoch
+        let curr_era = epoch.load(Ordering::Relaxed);
+
+        // Load the pointer - this can execute in parallel with epoch comparison
+        let result = ptr.load(Ordering::Acquire);
+
+        // Fast path: if epoch hasn't changed since last check, skip slot access
+        let last = self.last_epoch.get();
+        if curr_era != last {
+            // Epoch changed - update slot era
+            // Safety: slot is valid for the lifetime of the guard
+            let slot = unsafe { &*self.slot };
+            slot.era.store(curr_era, Ordering::SeqCst);
+            self.last_epoch.set(curr_era);
+        }
+
+        result
+    }
+
+    /// Get the slot pointer for unpin optimization.
+    #[inline]
+    pub fn slot_ptr(&self) -> *const Reservation {
+        self.slot
+    }
+}
+
+// Safety: CachedSlot is only used within a single thread (same as Guard)
+unsafe impl Send for CachedSlot {}
+
 /// Core collector managing memory reclamation state.
 pub struct Collector<const MAX_IDX: usize = DEFAULT_MAX_IDX> {
     /// Global era clock, incremented periodically during allocation.
-    pub(crate) epoch: AtomicU64,
+    /// Cache-padded to avoid false sharing with other fields.
+    pub(crate) epoch: CachePadded<AtomicU64>,
 
     /// Per-thread reservation arrays (MAX_IDX slots per thread).
     reservations: ThreadLocal<CachePadded<Reservations<MAX_IDX>>>,
@@ -88,7 +136,7 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
     /// Create a collector with estimated thread count.
     pub fn with_threads(threads: usize, epoch_freq: NonZeroU64, retire_freq: usize) -> Self {
         Self {
-            epoch: AtomicU64::new(1),
+            epoch: CachePadded::new(AtomicU64::new(1)),
             reservations: ThreadLocal::with_capacity(threads),
             batches: ThreadLocal::with_capacity(threads),
             alloc_count: ThreadLocal::with_capacity(threads),
@@ -104,7 +152,7 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
             .unwrap_or(1);
 
         Self {
-            epoch: AtomicU64::new(1),
+            epoch: CachePadded::new(AtomicU64::new(1)),
             reservations: ThreadLocal::with_capacity(cpus),
             batches: ThreadLocal::with_capacity(cpus),
             alloc_count: ThreadLocal::with_capacity(cpus),
@@ -159,6 +207,39 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
         }
     }
 
+    /// Pin a reservation slot and return a cached slot handle.
+    ///
+    /// The returned handle can be used with `protect_fast` to avoid TLS lookups.
+    #[inline]
+    pub fn pin_cached(&self, index: usize) -> CachedSlot {
+        debug_assert!(index < MAX_IDX, "index out of bounds");
+
+        let reservations = self.reservations.load();
+        let slot = &reservations.slots[index] as *const Reservation;
+
+        // Safety: slot is valid for the lifetime of the collector
+        let slot_ref = unsafe { &*slot };
+
+        // Increment guard count
+        let guards = slot_ref.guards.get();
+        slot_ref.guards.set(guards + 1);
+
+        if guards == 0 {
+            // First guard for this slot - mark as active
+            // SeqCst: establish total order with fence in try_retire
+            slot_ref.list.store(ptr::null_mut(), Ordering::SeqCst);
+        }
+
+        // Get current epoch for cache - this avoids slot.era update on first protect()
+        let curr_epoch = self.epoch.load(Ordering::Relaxed);
+
+        CachedSlot {
+            slot,
+            epoch: &*self.epoch,
+            last_epoch: Cell::new(curr_epoch),
+        }
+    }
+
     /// Unpin a reservation slot, traversing any accumulated nodes.
     #[inline]
     pub fn unpin(&self, index: usize) {
@@ -182,63 +263,29 @@ impl<const MAX_IDX: usize> Collector<MAX_IDX> {
         }
     }
 
-    /// The protect loop - safely load a pointer with era tracking.
+    /// Unpin using a cached slot pointer, avoiding TLS lookup.
     ///
-    /// This implements the core Crystalline-L protection algorithm:
-    /// 1. Load the pointer
-    /// 2. Check if our era matches the global era
-    /// 3. If not, update our era and retry
+    /// # Safety
+    ///
+    /// The slot pointer must be valid and come from this collector.
     #[inline]
-    pub fn protect<T>(&self, index: usize, ptr: &AtomicPtr<T>) -> *mut T {
-        if self.epoch_frequency.is_none() {
-            // Era tracking disabled, but loads still need SeqCst for total order
-            return ptr.load(Ordering::SeqCst);
-        }
+    pub unsafe fn unpin_cached(&self, slot: *const Reservation) {
+        // Safety: caller guarantees slot is valid
+        let slot = unsafe { &*slot };
 
-        let reservations = self.reservations.load();
-        let slot = &reservations.slots[index];
+        let guards = slot.guards.get();
+        slot.guards.set(guards - 1);
 
-        // Load our last recorded era
-        let mut prev_era = slot.era.load(Ordering::Relaxed);
+        if guards == 1 {
+            // Last guard for this slot - mark as inactive and traverse
+            // AcqRel: release critical section, acquire any new nodes
+            let head = slot.list.swap(Reservation::INVPTR, Ordering::AcqRel);
 
-        loop {
-            // SeqCst: participate in total order with retire's fence
-            let loaded = ptr.load(Ordering::SeqCst);
-
-            // Relaxed: we already have SeqCst above
-            let curr_era = self.epoch.load(Ordering::Relaxed);
-
-            if prev_era == curr_era {
-                return loaded;
+            if !head.is_null() && head != Reservation::INVPTR {
+                // Safety: head is a valid reservation list of BatchLinks
+                unsafe { self.traverse(head) };
             }
-
-            // Era changed - update and retry
-            prev_era = self.update_era(index, curr_era);
         }
-    }
-
-    /// Update the era for a reservation slot, traversing any pending nodes.
-    #[inline]
-    fn update_era(&self, index: usize, mut curr_era: u64) -> u64 {
-        let reservations = self.reservations.load();
-        let slot = &reservations.slots[index];
-
-        // If there are pending nodes, traverse them before updating era
-        if !slot.list.load(Ordering::Relaxed).is_null() {
-            let list = slot.list.swap(ptr::null_mut(), Ordering::AcqRel);
-
-            if list != Reservation::INVPTR && !list.is_null() {
-                // Safety: list is a valid reservation list of BatchLinks
-                unsafe { self.traverse(list) };
-            }
-
-            // Re-read era after traversal
-            curr_era = self.epoch.load(Ordering::Relaxed);
-        }
-
-        // SeqCst: establish total order with retire's fence
-        slot.era.store(curr_era, Ordering::SeqCst);
-        curr_era
     }
 
     /// Add a node to the retirement batch.
@@ -534,7 +581,7 @@ impl<const MAX_IDX: usize> Drop for Collector<MAX_IDX> {
 }
 
 /// Per-slot reservation state.
-struct Reservation {
+pub(crate) struct Reservation {
     /// Head of the reservation list (indices into the batch's nodes Vec).
     /// - INVPTR: slot is inactive
     /// - 0: slot is active, list is empty (null represented as 0, valid indices start at 1)

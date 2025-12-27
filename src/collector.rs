@@ -239,10 +239,11 @@ impl<'a, const MAX_IDX: usize> LocalHandle<'a, MAX_IDX> {
             index,
             MAX_IDX
         );
-        self.collector.raw.pin(index);
+        let cached_slot = self.collector.raw.pin_cached(index);
         Guard {
             collector: self.collector as *const _,
             index,
+            cached_slot: Some(cached_slot),
             _marker: PhantomData,
         }
     }
@@ -359,6 +360,8 @@ pub struct Guard<'a, const MAX_IDX: usize = { raw::DEFAULT_MAX_IDX }> {
     // Pointer to collector (null for unprotected guards)
     collector: *const Collector<MAX_IDX>,
     index: usize,
+    // Cached slot for fast protect (None for unprotected guards)
+    cached_slot: Option<raw::CachedSlot>,
     _marker: PhantomData<(&'a (), *mut ())>, // lifetime + !Send
 }
 
@@ -378,6 +381,7 @@ impl<'a, const MAX_IDX: usize> Guard<'a, MAX_IDX> {
         Guard {
             collector: ptr::null(),
             index: 0,
+            cached_slot: None,
             _marker: PhantomData,
         }
     }
@@ -407,12 +411,12 @@ impl<'a, const MAX_IDX: usize> Guard<'a, MAX_IDX> {
     /// ```
     #[inline]
     pub fn protect<T>(&self, ptr: &AtomicPtr<T>) -> *mut T {
-        if self.collector.is_null() {
-            // Unprotected: just load the pointer
-            ptr.load(Ordering::Acquire)
-        } else {
-            // Safety: collector is valid when not null
-            unsafe { (*self.collector).raw.protect(self.index, ptr) }
+        match &self.cached_slot {
+            Some(slot) => slot.protect(ptr),
+            None => {
+                // Unprotected: just load the pointer
+                ptr.load(Ordering::Acquire)
+            }
         }
     }
 
@@ -460,7 +464,17 @@ impl<const MAX_IDX: usize> Drop for Guard<'_, MAX_IDX> {
     fn drop(&mut self) {
         if !self.collector.is_null() {
             // Safety: collector is valid when not null
-            unsafe { (*self.collector).raw.unpin(self.index) };
+            unsafe {
+                match &self.cached_slot {
+                    Some(slot) => {
+                        // Use cached slot pointer to avoid TLS lookup
+                        (*self.collector).raw.unpin_cached(slot.slot_ptr());
+                    }
+                    None => {
+                        (*self.collector).raw.unpin(self.index);
+                    }
+                }
+            }
         }
     }
 }
