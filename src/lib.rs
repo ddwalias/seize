@@ -4,6 +4,7 @@
 mod collector;
 mod crystalline_box;
 mod header;
+mod membarrier;
 mod raw;
 mod tls;
 mod utils;

@@ -13,6 +13,8 @@ categories = ["concurrency", "memory-management"]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(miri)'] }
 
 [dependencies]
+libc = "0.2.178"
+windows-sys = "0.61.2"
 
 [dev-dependencies]
 criterion = "0.8.1"
